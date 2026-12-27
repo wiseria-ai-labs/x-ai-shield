@@ -1,6 +1,11 @@
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
 const ALNUM = /[\p{L}\p{N}]/gu;
 
+/** Longest post text sent to a classifier, in code points. */
+export const TEXT_MAX = 1500;
+/** Longest quoted or parent text, which only gives context. */
+export const CONTEXT_MAX = 500;
+
 export const MIN_CJK = 14;
 export const MIN_ALNUM = 30;
 

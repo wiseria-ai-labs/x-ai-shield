@@ -1,4 +1,4 @@
-# X AI Shield v0.1.1 UI 文案表（UI Copy）
+# X AI Shield v0.1.2 UI 文案表（UI Copy）
 
 > **文案原则**：极简、克制、无解释性段落；中文（`zh`）为主语言，英文（`en`）为备用语言；占位符使用 `{var}` 语法。
 
@@ -182,10 +182,12 @@
 | `signal.zh_empty_summary` | 空洞总结体 | Empty summary |
 | `signal.zh_content_farm` | 洗稿搬运 | Content farm |
 | `signal.zh_matrix_reply` | 矩阵互评 | Matrix reply |
+| `signal.news_digest_template` | 资讯拆解模版 | News digest |
 | `signal.en_antithesis_cliche` | 英文对仗套路 | Antithesis cliché |
 | `signal.en_thread_boi` | 增长黑客模版 | Thread cliché |
 | `signal.en_reply_bot` | 蹭流回复机 | Reply bot |
 | `signal.emoji_list_template` | 表情列表模版 | Emoji list |
+| `signal.emoji_punctuation` | 表情当标点 | Emoji punctuation |
 | `signal.low_info_filler` | 低信息空话 | Low-info filler |
 | `signal.synthetic_hook_cta` | 机械引流钩子 | Synthetic CTA |
 | `signal.balanced_hedging` | 端水工整腔 | Hedged tone |

@@ -5,7 +5,7 @@ import { createProvider } from '../providers/registry';
 import { normalizeHandle } from '../shared/handles';
 import type { ContentMessage, PageMessage, TabPush } from '../shared/messages';
 import { defaultSettings, normalizeLists, normalizeSettings } from '../shared/settings';
-import { truncate } from '../shared/text';
+import { CONTEXT_MAX, TEXT_MAX, truncate } from '../shared/text';
 import type {
   AccountAction,
   ContentView,
@@ -102,6 +102,8 @@ export class ShieldService {
     this.cache.load(stored);
     this.accounts.load(stored);
     this.stats.load(stored);
+    // Rows that expired or predate the current prompt go now rather than with the next diagnosis.
+    if (this.cache.dirty) this.scheduleFlush();
     await this.refreshAccess();
   }
 
@@ -172,10 +174,13 @@ export class ShieldService {
   // Stage 1
 
   private scan(req: ScanRequest): ScanItem {
+    const { quotedText, replyToText } = req.post;
     const post: PostInput = {
       ...req.post,
       authorHandle: normalizeHandle(req.post.authorHandle) ?? '',
-      text: truncate(req.post.text, 800),
+      text: truncate(req.post.text, TEXT_MAX),
+      quotedText: quotedText && truncate(quotedText, CONTEXT_MAX),
+      replyToText: replyToText && truncate(replyToText, CONTEXT_MAX),
     };
     const { postId } = post;
     if (!this.settings.enabled) return { postId, status: 'skipped' };

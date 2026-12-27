@@ -66,7 +66,7 @@ try {
   const before = await send({ type: 'page:dashboard' });
   assert.deepEqual(
     [before.settings.mode, before.settings.threshold, before.settings.activeProvider, before.problem],
-    ['badge', 75, 'gemini', 'noApiKey'],
+    ['badge', 65, 'gemini', 'noApiKey'],
   );
   const config = { baseUrl, apiKey: KEY, model: 'mock-model' };
   await send({ type: 'page:settings', patch: { activeProvider: 'openai_compatible', providers: { openai_compatible: config } } });

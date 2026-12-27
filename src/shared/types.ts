@@ -74,6 +74,8 @@ export interface Settings {
   autoScan: boolean;
   mode: DisplayMode;
   threshold: number;
+  /** Scoring scale `threshold` refers to; see normalizeSettings. */
+  rubricVersion: number;
   reasonLang: Lang;
   escalationEnabled: boolean;
   escalationThreshold: number;

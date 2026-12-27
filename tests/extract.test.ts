@@ -163,7 +163,10 @@ describe('extractPost', () => {
   });
 
   it('truncates long text and rejects non-posts', () => {
-    expect(extractPost(article({ ...base, html: 'x'.repeat(900) }))!.post.text).toHaveLength(800);
+    expect(extractPost(article({ ...base, html: 'x'.repeat(1500) }))!.post.text).toHaveLength(1500);
+    expect(extractPost(article({ ...base, html: 'x'.repeat(1600) }))!.post.text).toHaveLength(1500);
+    // Code points, not UTF-16 units.
+    expect(Array.from(extractPost(article({ ...base, html: '🚀'.repeat(1600) }))!.post.text)).toHaveLength(1500);
     document.body.innerHTML = '<article data-testid="tweet"><span>Ad</span></article>';
     expect(extractPost(document.querySelector('article')!)).toBeNull();
   });

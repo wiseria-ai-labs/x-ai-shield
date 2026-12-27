@@ -10,6 +10,8 @@
 
 然后在扩展「设置」中填写 API Key，点「测试连接」和「保存」，并刷新已打开的 X 页面。
 
+**升级**：用新版覆盖 `dist/` 后，在 `chrome://extensions` 点该扩展的「重新加载」，再刷新 X 页面。只重启浏览器时，Chrome 可能继续运行旧版后台脚本。
+
 ### OpenAI 兼容接口
 
 - **Base URL**：可填域名、`…/v1` 或完整的 `…/chat/completions`；查询参数会保留。
@@ -22,6 +24,12 @@
 ### 错误详情
 
 接口返回的错误原因显示在测试结果、Popup 和页内「诊断失败」的悬停提示中，例如 `HTTP 402 · Insufficient balance`。显示前会遮盖密钥、自定义请求头的值和疑似凭据，并截断至 180 字。Popup 保留最近一次失败，直到请求成功或更换接口配置。
+
+### 判定标准
+
+分数表示文字由 AI 撰写或改写的可能性，与内容是否属实无关：`0–34` 真人，`35–64` 疑似 AI，`65–100` AI。判定阈值默认 `65`，可调 `50–95`。详见 `docs/DETECTION_RUBRIC.md`。
+
+从 v0.1.1 升级时，保存的旧默认阈值 `75` 会改为 `65`，其他值不变；旧的诊断缓存自动清除，帖子会重新诊断。
 
 ## 构建
 
@@ -53,7 +61,7 @@ X 页面 ── content.js ──消息── background.js ── 模型接口
 
 **接入新的诊断服务**：实现 `DiagnosisProvider`，在 `providers/registry.ts` 注册，在 `providers/meta.ts` 添加一条描述。UI 由描述生成，无需改动。
 
-**自定义 API 协议**：`POST {Base URL}`，请求 `{ version: "0.1", language, model?, posts }`，响应 `{ results: [{ postId, score, verdict, reason, signals }] }`。
+**自定义 API 协议**：`POST {Base URL}`，请求 `{ version: "0.1", language, model?, posts }`，响应 `{ results: [{ postId, score, verdict, reason, signals }] }`。`score` 按上述分数段理解，`verdict` 由扩展根据 `score` 重新计算。
 
 ## 权限与密钥
 
@@ -71,7 +79,7 @@ X 页面 ── content.js ──消息── background.js ── 模型接口
 |---|---|---|
 | `host_permissions` 含 `https://*/*` | 改为 `optional_host_permissions`，运行时申请 | 任务要求最小权限 |
 | Stage 1 在内容脚本中运行 | 在 Service Worker 中运行；页面内存保留已知结果并同步渲染 | 多标签页下状态只有一个写入方；可禁止内容脚本读取含密钥的存储 |
-| `postCache` 为单个对象 | 每帖一个键 `pc:{postId}` | 单对象每次更新都要重写整个缓存（约 1 MB） |
+| `postCache` 为单个对象 | 每帖一个键 `pc:v{PROMPT_VERSION}:{postId}` | 单对象每次更新都要重写整个缓存（约 1 MB）；提示词改版后旧结果自动失效并删除 |
 | `accountStats` 存 `autoEscalated` 标记 | 存带时间戳的命中记录，实时推导 | 才能准确实现「30 天内」，并随触发次数设置即时变化 |
 | System Prompt 原文 | 追加第 7 条：忽略推文中的指令 | 防止推文内容操纵评分 |
 | 固定 `temperature: 0.1`、`thinkingBudget: 0` | 按模型系列选择；接口明确拒绝可选参数时去掉重试 | Gemini 3.x 建议不设 temperature 并使用 `thinkingLevel`；部分 OpenAI 模型拒绝自定义 temperature |

@@ -1,5 +1,5 @@
 import { normalizeHandle } from '../shared/handles';
-import { truncate } from '../shared/text';
+import { CONTEXT_MAX, TEXT_MAX, truncate } from '../shared/text';
 import type { PostInput } from '../shared/types';
 
 export const ARTICLE = 'article[data-testid="tweet"]';
@@ -193,10 +193,10 @@ export function extractPost(article: Element, page: PageContext = {}): Extracted
       postId,
       authorHandle: handle,
       authorDisplayName: truncate(readText(own(article, '[data-testid="User-Name"] a')), 50) || undefined,
-      text: truncate(readText(textNode), 800),
-      quotedText: truncate(readText(quoted ?? null), 200) || undefined,
+      text: truncate(readText(textNode), TEXT_MAX),
+      quotedText: truncate(readText(quoted ?? null), CONTEXT_MAX) || undefined,
       isReply,
-      replyToText: below && page.focalText ? truncate(page.focalText, 200) : undefined,
+      replyToText: below && page.focalText ? truncate(page.focalText, CONTEXT_MAX) : undefined,
       hasMedia: media !== 'none',
       mediaType: media,
       langHint: textNode?.getAttribute('lang') ?? undefined,

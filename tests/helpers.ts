@@ -37,8 +37,8 @@ export function result(postId: string, score: number): DiagnosisResult {
   return {
     postId,
     score,
-    verdict: score >= 75 ? 'ai' : score >= 45 ? 'uncertain' : 'human',
+    verdict: score >= 65 ? 'ai' : score >= 35 ? 'uncertain' : 'human',
     reason: '模板化对仗',
-    signals: score >= 75 ? ['zh_ai_cadence'] : [],
+    signals: score >= 65 ? ['zh_ai_cadence'] : [],
   };
 }

@@ -33,7 +33,7 @@ describe('PostCache', () => {
     await cache.flush();
     expect(cache.get('b')).toBeUndefined();
     expect(cache.get('a')).toBeDefined();
-    expect([...kv.data.keys()].sort()).toEqual(['pc:a', 'pc:c']);
+    expect([...kv.data.keys()].sort()).toEqual(['pc:v2:a', 'pc:v2:c']);
   });
 
   it('restores recency order and drops expired or corrupt rows on load', async () => {
@@ -43,12 +43,12 @@ describe('PostCache', () => {
     for (const id of ['a', 'b', 'c']) first.set(id, rec());
     first.get('a');
     await first.flush();
-    await kv.set({ 'pc:bad': { score: 'x' } });
+    await kv.set({ 'pc:v2:bad': { score: 'x' } });
 
     const second = new PostCache(kv, () => ++now, 2);
     second.load(await kv.get(null));
     await second.flush();
-    expect([...kv.data.keys()].sort()).toEqual(['pc:a', 'pc:c']);
+    expect([...kv.data.keys()].sort()).toEqual(['pc:v2:a', 'pc:v2:c']);
   });
 
   it('writes only what changed', async () => {
@@ -60,9 +60,52 @@ describe('PostCache', () => {
     kv.writes = [];
     cache.set('b', rec(10));
     await cache.flush();
-    expect(kv.writes).toEqual(['pc:b']);
+    expect(kv.writes).toEqual(['pc:v2:b']);
     await cache.clear();
     expect(kv.data.size).toBe(0);
+  });
+
+  describe('rows from another prompt version', () => {
+    const row = { ...rec(24), cachedAt: 1000, lastAccessedAt: 1000 };
+    async function upgraded() {
+      const kv = new MemoryKV();
+      await kv.set({
+        'pc:1890123456789012345': row,
+        'pc:v1:2': row,
+        'pc:v2:3': { ...row, score: 90 },
+        accountStats: { bot: { hits: [] } },
+        settings: { enabled: true },
+      });
+      const cache = new PostCache(kv, () => 2000);
+      cache.load(await kv.get(null));
+      return { kv, cache };
+    }
+
+    it('are never served, and are removed without touching anything else', async () => {
+      const { kv, cache } = await upgraded();
+      expect(cache.size).toBe(1);
+      for (const id of ['1890123456789012345', '2', 'v1:2']) expect(cache.get(id)).toBeUndefined();
+      expect(cache.get('3')).toMatchObject({ score: 90 });
+      expect(cache.dirty).toBe(true);
+      await cache.flush();
+      expect([...kv.data.keys()].sort()).toEqual(['accountStats', 'pc:v2:3', 'settings']);
+      expect(cache.dirty).toBe(false);
+    });
+
+    it('stay due for removal when the first attempt fails', async () => {
+      const { kv, cache } = await upgraded();
+      kv.failing = true;
+      await expect(cache.flush()).rejects.toThrow('quota');
+      kv.failing = false;
+      await cache.flush();
+      expect([...kv.data.keys()].filter((k) => k.startsWith('pc:'))).toEqual(['pc:v2:3']);
+    });
+
+    it('go with a cleared cache', async () => {
+      const { kv, cache } = await upgraded();
+      await cache.clear();
+      expect([...kv.data.keys()].sort()).toEqual(['accountStats', 'settings']);
+    });
   });
 });
 
@@ -77,7 +120,7 @@ describe('storage failures', () => {
     for (const s of stores) await expect(s.flush()).rejects.toThrow('quota');
     kv.failing = false;
     for (const s of stores) await s.flush();
-    expect([...kv.data.keys()].sort()).toEqual(['accountStats', 'dailyStats', 'pc:a']);
+    expect([...kv.data.keys()].sort()).toEqual(['accountStats', 'dailyStats', 'pc:v2:a']);
   });
 
   it('still removes cleared rows when the first attempt fails', async () => {
@@ -112,7 +155,7 @@ describe('storage failures', () => {
     cache.set('new', rec());
     release();
     await Promise.all([flushing, clearing, cache.flush()]);
-    expect([...kv.data.keys()]).toEqual(['pc:new']);
+    expect([...kv.data.keys()]).toEqual(['pc:v2:new']);
   });
 });
 
@@ -188,12 +231,24 @@ describe('settings', () => {
       enabled: true,
       autoScan: true,
       mode: 'badge',
-      threshold: 75,
+      threshold: 65,
       reasonLang: 'zh',
       escalationThreshold: 3,
       activeProvider: 'gemini',
       providers: { gemini: { model: 'gemini-2.5-flash', apiKey: '' } },
     });
+  });
+  it.each([
+    ['the old default', { threshold: 75 }, 65],
+    ['nothing stored', {}, 65],
+    ['a lower choice', { threshold: 60 }, 60],
+    ['a higher choice', { threshold: 90 }, 90],
+    ['75 chosen on the current scale', { threshold: 75, rubricVersion: 2 }, 75],
+  ])('threshold after an upgrade: %s', (_, stored, threshold) => {
+    const s = normalizeSettings({ ...stored, mode: 'fold', providers: { gemini: { apiKey: 'k' } } });
+    expect(s).toMatchObject({ threshold, mode: 'fold', providers: { gemini: { apiKey: 'k' } } });
+    // Saving and loading again changes nothing.
+    expect(normalizeSettings(s)).toEqual(s);
   });
   it('repairs invalid values', () => {
     const s = normalizeSettings({ mode: 'x', threshold: 999, escalationThreshold: 0, activeProvider: 'nope' });
@@ -205,12 +260,14 @@ describe('settings', () => {
     expect(normalizeHandle('way_too_long_handle')).toBeNull();
   });
   it.each([
-    [75, 75, 'ai'],
-    [74, 75, 'uncertain'],
-    [45, 75, 'uncertain'],
-    [44, 75, 'human'],
+    [65, 65, 'ai'],
+    [64, 65, 'uncertain'],
+    [35, 65, 'uncertain'],
+    [34, 65, 'human'],
     [35, 50, 'uncertain'],
     [34, 50, 'human'],
+    [74, 75, 'uncertain'],
     [80, 95, 'uncertain'],
+    [34, 95, 'human'],
   ])('score %i at threshold %i is %s', (score, threshold, v) => expect(effectiveVerdict(score, threshold)).toBe(v));
 });

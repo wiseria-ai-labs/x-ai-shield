@@ -1,10 +1,13 @@
+import { PROMPT_VERSION } from '../providers/prompt';
 import type { DiagnosisRecord } from '../shared/types';
 import { rubricVerdict } from '../shared/verdict';
 import type { KV } from './kv';
 
 export const POST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const POST_CAP = 3000;
-const PREFIX = 'pc:';
+/** Every cache row, whatever its version. v0.1.1 and older wrote `pc:{postId}`. */
+const FAMILY = 'pc:';
+const PREFIX = `${FAMILY}v${PROMPT_VERSION}:`;
 
 interface Entry extends Omit<DiagnosisRecord, 'cached'> {
   cachedAt: number;
@@ -27,12 +30,14 @@ function isEntry(v: unknown): v is Entry {
 
 /**
  * TTL + LRU cache of diagnoses. One storage key per post, so an update writes
- * a few hundred bytes instead of re-serializing the whole cache.
+ * a few hundred bytes instead of re-serializing the whole cache. The key names
+ * the prompt version: rows from another version are never read, only removed.
  */
 export class PostCache {
-  /** Insertion order is recency order: first = least recently used. */
+  /** By storage key. Insertion order is recency order: first = least recently used. */
   private entries = new Map<string, Entry>();
-  private readonly dirty = new Set<string>();
+  /** Storage keys whose row must be rewritten or, without an entry, removed. */
+  private readonly unsaved = new Set<string>();
   /** Storage operations run one at a time, so a slow flush cannot write back what clear() removed. */
   private tail: Promise<void> = Promise.resolve();
 
@@ -46,14 +51,17 @@ export class PostCache {
   load(stored: Record<string, unknown>): void {
     const live: [string, Entry][] = [];
     for (const [key, value] of Object.entries(stored)) {
-      if (!key.startsWith(PREFIX)) continue;
-      const id = key.slice(PREFIX.length);
-      if (isEntry(value) && !this.expired(value)) live.push([id, value]);
-      else this.dirty.add(id);
+      if (!key.startsWith(FAMILY)) continue;
+      if (key.startsWith(PREFIX) && isEntry(value) && !this.expired(value)) live.push([key, value]);
+      else this.unsaved.add(key);
     }
     live.sort((a, b) => a[1].lastAccessedAt - b[1].lastAccessedAt);
     this.entries = new Map(live);
     this.evict();
+  }
+
+  get dirty(): boolean {
+    return this.unsaved.size > 0;
   }
 
   get size(): number {
@@ -61,13 +69,14 @@ export class PostCache {
   }
 
   get(postId: string): DiagnosisRecord | undefined {
-    const entry = this.entries.get(postId);
+    const key = PREFIX + postId;
+    const entry = this.entries.get(key);
     if (!entry) return undefined;
-    this.entries.delete(postId);
-    this.dirty.add(postId);
+    this.entries.delete(key);
+    this.unsaved.add(key);
     if (this.expired(entry)) return undefined;
     entry.lastAccessedAt = this.now();
-    this.entries.set(postId, entry);
+    this.entries.set(key, entry);
     const { score, reason, signals, source, model } = entry;
     return { score, verdict: rubricVerdict(score), reason, signals, source, model, cached: true };
   }
@@ -75,19 +84,20 @@ export class PostCache {
   set(postId: string, record: DiagnosisRecord): void {
     const { score, verdict, reason, signals, source, model } = record;
     const at = this.now();
-    this.entries.delete(postId);
-    this.entries.set(postId, { score, verdict, reason, signals, source, model, cachedAt: at, lastAccessedAt: at });
-    this.dirty.add(postId);
+    const key = PREFIX + postId;
+    this.entries.delete(key);
+    this.entries.set(key, { score, verdict, reason, signals, source, model, cachedAt: at, lastAccessedAt: at });
+    this.unsaved.add(key);
     this.evict();
   }
 
   /** Forgets everything at once; the stored rows follow. */
   clear(): Promise<void> {
-    const ids = [...new Set([...this.entries.keys(), ...this.dirty])];
+    const keys = [...new Set([...this.entries.keys(), ...this.unsaved])];
     this.entries.clear();
-    this.dirty.clear();
-    return this.enqueue(ids, async () => {
-      if (ids.length) await this.kv.remove(ids.map((id) => PREFIX + id));
+    this.unsaved.clear();
+    return this.enqueue(keys, async () => {
+      if (keys.length) await this.kv.remove(keys);
     });
   }
 
@@ -95,10 +105,10 @@ export class PostCache {
     return this.enqueue([], () => this.write());
   }
 
-  /** `ids` are marked dirty again if the operation fails, so the next flush settles them. */
-  private enqueue(ids: string[], op: () => Promise<void>): Promise<void> {
+  /** `keys` are marked unsaved again if the operation fails, so the next flush settles them. */
+  private enqueue(keys: string[], op: () => Promise<void>): Promise<void> {
     const done = this.tail.then(op).catch((e: unknown) => {
-      for (const id of ids) this.dirty.add(id);
+      for (const key of keys) this.unsaved.add(key);
       throw e;
     });
     this.tail = done.catch(() => undefined);
@@ -106,20 +116,20 @@ export class PostCache {
   }
 
   private async write(): Promise<void> {
-    const ids = [...this.dirty];
+    const keys = [...this.unsaved];
     const writes: Record<string, unknown> = {};
     const removes: string[] = [];
-    for (const id of ids) {
-      const entry = this.entries.get(id);
-      if (entry) writes[PREFIX + id] = entry;
-      else removes.push(PREFIX + id);
+    for (const key of keys) {
+      const entry = this.entries.get(key);
+      if (entry) writes[key] = entry;
+      else removes.push(key);
     }
-    this.dirty.clear();
+    this.unsaved.clear();
     try {
       if (removes.length) await this.kv.remove(removes);
       if (Object.keys(writes).length) await this.kv.set(writes);
     } catch (e) {
-      for (const id of ids) this.dirty.add(id);
+      for (const key of keys) this.unsaved.add(key);
       throw e;
     }
   }
@@ -129,10 +139,10 @@ export class PostCache {
   }
 
   private evict(): void {
-    for (const id of this.entries.keys()) {
+    for (const key of this.entries.keys()) {
       if (this.entries.size <= this.cap) break;
-      this.entries.delete(id);
-      this.dirty.add(id);
+      this.entries.delete(key);
+      this.unsaved.add(key);
     }
   }
 }

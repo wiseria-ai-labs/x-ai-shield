@@ -7,7 +7,7 @@ import { timeline, tweetHtml, type TweetFixture } from './fixtures';
 import { LONG, result } from './helpers';
 
 const VIEW: ContentView = {
-  enabled: true, autoScan: true, mode: 'badge', threshold: 75, lang: 'zh', whitelist: [], blocklist: [],
+  enabled: true, autoScan: true, mode: 'badge', threshold: 65, lang: 'zh', whitelist: [], blocklist: [],
 };
 const tweet = (id: string, over: Partial<TweetFixture> = {}): TweetFixture => ({ id, handle: 'alice', html: LONG, ...over });
 const record = (score: number, over: Partial<DiagnosisRecord> = {}): DiagnosisRecord => ({ ...result('', score), source: 'gemini', ...over });

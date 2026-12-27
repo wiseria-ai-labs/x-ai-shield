@@ -24,8 +24,8 @@
 | # | 议题 | 确认决策 | 依据 |
 |---|---|---|---|
 | D1 | **默认处理模式** | **`badge`（仅标记）**（覆盖早期默认折叠方案） | 便于用户边刷推边做准确率体感评测；保留 `fold` / `hide` 一键切换 |
-| D2 | **「已拦截」在 `badge` 模式的统计口径** | 统计当日去重后 **最终得分 `score >= threshold`（默认 `75`）的帖子数**（全模式口径统一） | 在 `badge` / `fold` / `hide` 间切换时统计口径保持一致，代表“命中 AI 阈值” |
-| D3 | **得分、Verdict 与阈值联动** | LLM 按固定标尺输出 `score`（0–100）；前端按当前 `threshold`（默认 `75`）动态映射有效状态：`score >= threshold` 为 `ai`，`uncertainFloor <= score < threshold` 为 `uncertain`（`uncertainFloor = min(45, threshold - 15)`），其余为 `human` | 拖动阈值滑块时，缓存帖子即时重算展示状态，无需重新调用 LLM |
+| D2 | **「已拦截」在 `badge` 模式的统计口径** | 统计当日去重后 **最终得分 `score >= threshold`（默认 `65`）的帖子数**（全模式口径统一） | 在 `badge` / `fold` / `hide` 间切换时统计口径保持一致，代表“命中 AI 阈值” |
+| D3 | **得分、Verdict 与阈值联动** | LLM 按固定标尺输出 `score`（0–100）；前端按当前 `threshold`（默认 `65`）动态映射有效状态：`score >= threshold` 为 `ai`，`uncertainFloor <= score < threshold` 为 `uncertain`（`uncertainFloor = 35`），其余为 `human` | 拖动阈值滑块时，缓存帖子即时重算展示状态，无需重新调用 LLM |
 | D4 | **三种判定在各模式下的页内呈现** | **`badge` 模式**：`ai` 显示红/珊瑚色胶囊（`AI {score}% · {reason}`）；`uncertain` 显示琥珀色胶囊（`疑似 AI {score}% · {reason}`）；`human` 显示极简低对比微胶囊（仅 `真人 · AI {score}%`，不展开理由，点击可见详情）。**`fold`/`hide` 模式**：仅 `ai` 触发折叠/隐藏，`uncertain` 显示琥珀色胶囊，`human` 完全不渲染胶囊 | 兼顾 `badge` 模式的体感覆盖可见性与 `fold`/`hide` 模式的极简干净；统一标明 `AI {score}%` 避免“真人 14%”产生正反概率歧义 |
 | D5 | **胶囊挂载位置与防抖动（Zero CLS）** | 诊断胶囊挂载在 **`[data-testid="tweetText"]` 正下方**（无文本节点时挂载在底部互动栏 `[role="group"]` 上方） | 异步 LLM 返回后不会导致正在阅读的正文向下跳动，且拥有完整卡片宽度显示一行短理由 |
 | D6 | **手动诊断触发入口** | 在每条推文右上角菜单（`...` 旁）注入一枚极简低对比度盾牌图标按钮（hover 显现完整对比度）；点击未诊断/被跳过的帖子立即单条诊断，点击已诊断帖子打开详情 Popover | 不依赖自动扫描开关，即使 `autoScan = false` 或短文本被自动跳过，仍可随时手动诊断 |
@@ -51,7 +51,7 @@
   3. 推文详情页与回复串（`/*/status/*`）
 - **SPA 导航与虚拟列表兼容**：
   - 监听 X SPA 路由变化与 DOM 复用，为已绑定 `<article data-testid="tweet">` 记录 `data-xas-post-id`；当 X 虚拟列表回收节点渲染新 `postId` 时，自动清理旧 UI 并按新 `postId` 重新挂载。
-  - **引用推文（Quote Tweet）**：主诊断文本为外层引用者的发言，被引用的内层文本作为 `quotedText`（截断至 200 字符）供上下文参考，禁止将被引用者的 AI 味归咎于外层人类评论者。
+  - **引用推文（Quote Tweet）**：主诊断文本为外层引用者的发言，被引用的内层文本作为 `quotedText`（截断至 500 字符）供上下文参考，禁止将被引用者的 AI 味归咎于外层人类评论者。
   - **转推（Repost / RT）**：提取原推文的 `postId`、原作者 `handle` 与正文，确保同一条原推被多人转发时直接命中缓存。
 
 ### 3.2 两阶段混合检测引擎
@@ -87,10 +87,10 @@ export interface PostInput {
   postId: string;
   authorHandle: string;
   authorDisplayName?: string;
-  text: string;               // 截断至最多 800 字符
-  quotedText?: string;        // 可选，截断至最多 200 字符
+  text: string;               // 截断至最多 1500 字符
+  quotedText?: string;        // 可选，截断至最多 500 字符
   isReply: boolean;
-  replyToText?: string;       // 回复串中的父推文摘要，截断至最多 200 字符
+  replyToText?: string;       // 回复串中的父推文摘要，截断至最多 500 字符
   hasMedia: boolean;
   mediaType?: 'image' | 'video' | 'card' | 'none';
   langHint?: string;          // X DOM lang 属性（如 zh / en / ja）
@@ -191,7 +191,7 @@ export interface DiagnosisProvider {
 3. **核心控制区**：
    - `自动扫描` 开关（默认开启）
    - `处理模式` 分段选择器：`仅标记`（默认） / `折叠` / `隐藏`
-   - `判定阈值` 滑块（范围 `50–95`，步长 `5`，默认 `75`，右侧实时数字显示）
+   - `判定阈值` 滑块（范围 `50–95`，步长 `5`，默认 `65`，右侧实时数字显示）
 4. **今日数据（3 列紧凑数字卡）**：
    - `今日扫描` | `已拦截` | `缓存命中`（每日本地零点自动归零）
 5. **底栏**：当前 Provider/Model 简短标识（如 `gemini-2.5-flash`）+ `设置` 按钮（打开 Options 页）。
@@ -217,7 +217,7 @@ export interface DiagnosisProvider {
 ## 4. 存储结构与构建交付要求
 
 ### 4.1 `chrome.storage.local` 数据键规划
-- `settings`: `{ enabled, autoScan, mode, threshold, reasonLang, escalationEnabled, escalationThreshold, activeProvider, providers: { gemini, openai_compatible, custom_api } }`
+- `settings`: `{ enabled, autoScan, mode, threshold, rubricVersion, reasonLang, escalationEnabled, escalationThreshold, activeProvider, providers: { gemini, openai_compatible, custom_api } }`
 - `lists`: `{ whitelist: string[], blocklist: string[] }`
 - `postCache`: `{ [postId]: { score, verdict, reason, signals, source, model?, cachedAt, lastAccessedAt } }`（TTL 7 天，LRU <= 3,000）
 - `accountStats`: `{ [handle]: { recentAiPostIds: string[], lastHitAt, autoEscalated, escalatedAt? } }`（TTL 30 天，LRU <= 1,000）
@@ -242,7 +242,7 @@ export interface DiagnosisProvider {
 - [ ] `dist/` 包含 `manifest.json`（`manifest_version: 3`）及 `16/48/128` 三尺寸 PNG 图标，可在 Chrome 本地成功 Load unpacked 且无 Manifest 报错。
 
 ### B. 默认配置与 Popup / Options
-- [ ] 首次安装默认开启扩展、开启自动扫描、默认模式为 **`badge`（仅标记）**、默认阈值为 **`75`**、默认理由语言为 **`zh`**、默认 Provider 为 **`gemini` (`gemini-2.5-flash`)**。
+- [ ] 首次安装默认开启扩展、开启自动扫描、默认模式为 **`badge`（仅标记）**、默认阈值为 **`65`**、默认理由语言为 **`zh`**、默认 Provider 为 **`gemini` (`gemini-2.5-flash`)**。
 - [ ] Popup、Options 与页内胶囊均无大段解释说明文字，界面简洁紧凑。
 - [ ] Options 配置 Gemini / OpenAI-compatible / Custom API 后，点击「测试连接」可返回真实延迟与成功/失败结果；API Key 仅存于 `chrome.storage.local` 且在输入框默认脱敏。
 - [ ] 拖动阈值滑块或切换模式（仅标记 / 折叠 / 隐藏）后，已打开的 X 标签页中已诊断推文即时刷新展示形态，无需刷新页面或重调 LLM。

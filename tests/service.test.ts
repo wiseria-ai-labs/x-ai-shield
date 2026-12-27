@@ -82,6 +82,49 @@ describe('ShieldService', () => {
     expect((await again.dashboard()).stats).toEqual({ scanned: 2, flagged: 2, cacheHits: 1 });
   });
 
+  it('starts afresh after an upgrade from v0.1.1', async () => {
+    const at = Date.now() - 1000;
+    const kv = new MemoryKV();
+    const accountStats = { bot: { hits: [{ id: '9', at }] } };
+    const lists = { whitelist: ['friend'], blocklist: [] };
+    await kv.set({
+      settings: { threshold: 75, mode: 'fold', providers: { gemini: { apiKey: 'k' } } },
+      lists,
+      accountStats,
+      'pc:1': { ...result('1', 24), source: 'gemini', cachedAt: at, lastAccessedAt: at },
+      'pc:2': { ...result('2', 38), source: 'gemini', cachedAt: at, lastAccessedAt: at },
+    });
+    const s = setup({ kv, reply: all(70) });
+    expect(await s.dashboard()).toMatchObject({ cacheCount: 0, settings: { threshold: 65, mode: 'fold' } });
+    // Old rows go by themselves, before anything is scanned.
+    await s.settle();
+    expect([...kv.data.keys()].sort()).toEqual(['accountStats', 'lists', 'settings']);
+    expect((await kv.get(['accountStats', 'lists']))).toEqual({ accountStats, lists });
+
+    expect((await s.scan(req('1')))[0]!.status).toBe('pending');
+    await s.settle();
+    expect(s.results()[0]).toMatchObject({ postId: '1', record: { score: 70, verdict: 'ai' } });
+    expect((await s.dashboard()).stats).toMatchObject({ scanned: 1, flagged: 1 });
+  });
+
+  it('keeps a threshold of 75 that was chosen after the upgrade', async () => {
+    const s = setup();
+    await s.set({ threshold: 75 });
+    expect((await setup({ kv: s.kv }).dashboard()).settings.threshold).toBe(75);
+  });
+
+  it('limits what is sent to the classifier', async () => {
+    let sent: PostInput[] = [];
+    const s = setup({ reply: (posts) => all(5)((sent = posts)) });
+    const long = 'word '.repeat(400);
+    await s.scan(req('1', { text: long, quotedText: long, replyToText: long }), req('2', { text: long.slice(0, 1400) }));
+    await s.settle();
+    expect(sent.map((p) => [p.text.length, p.quotedText?.length, p.replyToText?.length])).toEqual([
+      [1500, 500, 500],
+      [1400, undefined, undefined],
+    ]);
+  });
+
   it('spends nothing on leaks, short posts, listed accounts or native labels', async () => {
     const s = setup();
     await s.account('whitelist', '@Friend');
@@ -385,7 +428,7 @@ describe('ShieldService', () => {
     expect([...s.kv.data.keys()]).toEqual(['settings']);
     s.kv.failing = false;
     await vi.advanceTimersByTimeAsync(10_000);
-    expect([...s.kv.data.keys()].sort()).toEqual(['accountStats', 'dailyStats', 'pc:1', 'settings']);
+    expect([...s.kv.data.keys()].sort()).toEqual(['accountStats', 'dailyStats', 'pc:v2:1', 'settings']);
   });
 
   describe('failure details', () => {
