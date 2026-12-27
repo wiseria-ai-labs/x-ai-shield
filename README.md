@@ -1,0 +1,73 @@
+# X AI Shield
+
+识别并标记或过滤 X 上的 AI 生成内容。Chrome 扩展（Manifest V3），自带 API Key，仅供本地加载。
+
+## 安装
+
+1. 解压扩展包（或执行下方构建，得到 `dist/`）
+2. 打开 `chrome://extensions`，开启右上角「开发者模式」
+3. 点击「加载已解压的扩展程序」，选择 `dist/`
+
+然后在扩展「设置」中填写 API Key，点「测试连接」和「保存」，并刷新已打开的 X 页面。
+
+## 构建
+
+需要 Node.js 22+。
+
+```bash
+npm ci
+npm test         # 单元测试
+npm run build    # 类型检查 + 构建 dist/ + 校验 manifest 引用
+npm run e2e      # 可选：在 Chromium 中加载 dist/，使用本地模拟的 X 页面和模型接口
+```
+
+`npm run e2e` 使用 Playwright 下载的 Chromium，或通过 `CHROMIUM=/path/to/chrome` 指定。`node scripts/gen-icons.mjs` 从 `assets/icon.svg` 重新生成图标。
+
+## 架构
+
+```
+X 页面 ── content.js ──消息── background.js ── 模型接口
+          提取 / 渲染          Stage 1、缓存、计数、批量队列、重试
+```
+
+| 目录 | 职责 |
+|---|---|
+| `src/content` | 推文提取、节点复用处理、胶囊 / 折叠条 / 浮层 |
+| `src/engine` | Stage 1 规则与优先级（纯函数） |
+| `src/background` | 唯一的状态写入方：缓存、账号统计、每日计数、队列、重试与冷却 |
+| `src/providers` | `DiagnosisProvider` 接口与 Gemini、OpenAI 兼容、自定义 API 适配器 |
+| `src/pages` | Popup 与 Options |
+
+**接入新的诊断服务**：实现 `DiagnosisProvider`，在 `providers/registry.ts` 注册，在 `providers/meta.ts` 添加一条描述。UI 由描述生成，无需改动。
+
+**自定义 API 协议**：`POST {Base URL}`，请求 `{ version: "0.1", language, model?, posts }`，响应 `{ results: [{ postId, score, verdict, reason, signals }] }`。
+
+## 权限与密钥
+
+- `storage`：保存设置、名单与缓存。
+- `x.com`、`twitter.com`：页内标记。`generativelanguage.googleapis.com`：默认的 Gemini 接口。
+- 其他接口域名在点击「保存」或「测试连接」时单独申请。
+- API Key 只存于 `chrome.storage.local`，内容脚本无权读取，只发往所配置的 Base URL；除本机地址外必须为 HTTPS。
+- 被诊断的推文正文、作者与上下文会发送给所配置的模型服务。
+
+## Deviations
+
+与 `docs/` 的差异及原因：
+
+| 文档 | 实现 | 原因 |
+|---|---|---|
+| `host_permissions` 含 `https://*/*` | 改为 `optional_host_permissions`，运行时申请 | 任务要求最小权限 |
+| Stage 1 在内容脚本中运行 | 在 Service Worker 中运行；页面内存保留已知结果并同步渲染 | 多标签页下状态只有一个写入方；可禁止内容脚本读取含密钥的存储 |
+| `postCache` 为单个对象 | 每帖一个键 `pc:{postId}` | 单对象每次更新都要重写整个缓存（约 1 MB） |
+| `accountStats` 存 `autoEscalated` 标记 | 存带时间戳的命中记录，实时推导 | 才能准确实现「30 天内」，并随触发次数设置即时变化 |
+| System Prompt 原文 | 追加第 7 条：忽略推文中的指令 | 防止推文内容操纵评分 |
+| 固定 `temperature: 0.1`、`thinkingBudget: 0` | 按模型系列选择；接口明确拒绝可选参数时去掉重试 | Gemini 3.x 建议不设 temperature 并使用 `thinkingLevel`；部分 OpenAI 模型拒绝自定义 temperature |
+| `spam_template` 命中多维特征 | 须同时有诱饵、站外联系方式及另外两项特征 | 避免误伤正常的项目空投公告 |
+| `hide` / `fold` 作用于全部推文 | 详情页的主推文只标记 | 否则主动打开的推文会是空白 |
+| 屏蔽账号的浮层含「重新诊断」 | 不显示 | 屏蔽列表优先级更高，重判不会改变结果 |
+| 界面语言未定义 | 跟随「理由语言」 | 避免中英混排 |
+| `UI_COPY.md` | 新增 4 条错误文案（服务异常、请求被拒、缺少模型名、未授权域名） | 对应的失败没有现成文案 |
+
+折叠条额外显示 `@handle`，以明确「屏蔽账号」的对象。连续 3 批失败（任何原因）会暂停自动扫描 30 秒。
+
+**默认模型**：按要求为 `gemini-2.5-flash`。Google 已于 2026-12-01 将其停用，请求自动转至 `gemini-3.5-flash-lite`（[说明](https://aistudio.google.com/docs/deprecations)），可在设置中改为其他模型。
