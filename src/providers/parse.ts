@@ -1,28 +1,32 @@
 import type { DiagnosisResult, Lang, PostInput } from '../shared/types';
 import { rubricVerdict } from '../shared/verdict';
 import { ProviderError } from './errors';
+import { withLocalIds } from './prompt';
 import { LLM_SIGNALS } from './schema';
 
 const KNOWN_SIGNALS = new Set<string>(LLM_SIGNALS);
 const REASON_MAX: Record<Lang, number> = { zh: 24, en: 60 };
 
-function parseJsonText(text: string): unknown {
+function itemsOf(data: unknown): unknown[] | null {
+  if (Array.isArray(data)) return data;
+  const results = (data as { results?: unknown } | null)?.results;
+  return Array.isArray(results) ? results : null;
+}
+
+/** Result items from model text: bare, fenced, or wrapped in prose, as an object or an array. */
+function itemsFromText(text: string): unknown[] | null {
   const unfenced = text.trim().replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/, '');
-  try {
-    return JSON.parse(unfenced);
-  } catch {
-    // Some OpenAI-compatible models wrap the object in prose.
-    const start = unfenced.indexOf('{');
-    const end = unfenced.lastIndexOf('}');
-    if (start >= 0 && end > start) {
-      try {
-        return JSON.parse(unfenced.slice(start, end + 1));
-      } catch {
-        /* fall through */
-      }
+  const between = (open: string, close: string) =>
+    unfenced.slice(Math.max(0, unfenced.indexOf(open)), unfenced.lastIndexOf(close) + 1);
+  for (const candidate of [unfenced, between('{', '}'), between('[', ']')]) {
+    try {
+      const items = itemsOf(JSON.parse(candidate));
+      if (items) return items;
+    } catch {
+      /* try the next reading */
     }
-    throw new ProviderError('invalidResponse');
   }
+  return null;
 }
 
 function cleanScore(raw: unknown): number | null {
@@ -51,9 +55,8 @@ function cleanSignals(raw: unknown): string[] {
  * duplicate and malformed items are dropped; the caller handles missing ones.
  */
 export function parseResults(raw: unknown, posts: PostInput[], lang: Lang): DiagnosisResult[] {
-  const data = typeof raw === 'string' ? parseJsonText(raw) : raw;
-  const items = Array.isArray(data) ? data : (data as { results?: unknown } | null)?.results;
-  if (!Array.isArray(items)) throw new ProviderError('invalidResponse');
+  const items = typeof raw === 'string' ? itemsFromText(raw) : itemsOf(raw);
+  if (!items) throw new ProviderError('invalidResponse');
 
   const wanted = new Set(posts.map((p) => p.postId));
   const results: DiagnosisResult[] = [];
@@ -72,4 +75,12 @@ export function parseResults(raw: unknown, posts: PostInput[], lang: Lang): Diag
   }
   if (!results.length && posts.length) throw new ProviderError('invalidResponse');
   return results;
+}
+
+/** Parse the answer to userPrompt(posts), translating its local numbering back to post ids. */
+export function parseReply(text: string, posts: PostInput[], lang: Lang): DiagnosisResult[] {
+  return parseResults(text, withLocalIds(posts), lang).map((r) => ({
+    ...r,
+    postId: posts[Number(r.postId) - 1]!.postId,
+  }));
 }

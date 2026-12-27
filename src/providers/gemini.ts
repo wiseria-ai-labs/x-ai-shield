@@ -2,7 +2,7 @@ import type { DiagnoseOptions, DiagnosisResult, PostInput } from '../shared/type
 import { BaseProvider, TunableRequest } from './base';
 import { ProviderError } from './errors';
 import { parseBody, trimSlash } from './http';
-import { parseResults } from './parse';
+import { parseReply } from './parse';
 import { systemPrompt, userPrompt } from './prompt';
 import { GEMINI_RESPONSE_SCHEMA } from './schema';
 
@@ -47,6 +47,6 @@ export class GeminiProvider extends BaseProvider {
       .map((p) => p.text ?? '')
       .join('');
     if (!text) throw new ProviderError('invalidResponse');
-    return parseResults(text, posts, opts.language);
+    return parseReply(text, posts, opts.language);
   }
 }

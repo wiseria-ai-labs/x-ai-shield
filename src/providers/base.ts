@@ -66,10 +66,17 @@ export class TunableRequest {
     signal?: AbortSignal,
   ): Promise<HttpResponse> {
     for (;;) {
-      const res = await postJson(url, headers, build((n) => !this.dropped.has(n)), signal);
+      // Judge the reply by what this request carried: a concurrent one may have dropped the parameter since.
+      const used = new Set<string>();
+      const use = (name: string) => {
+        if (this.dropped.has(name)) return false;
+        used.add(name);
+        return true;
+      };
+      const res = await postJson(url, headers, build(use), signal);
       const rejected =
         res.status === 400
-          ? this.tunables.find((p) => !this.dropped.has(p.name) && p.rejectedBy.test(res.body))
+          ? this.tunables.find((p) => used.has(p.name) && p.rejectedBy.test(res.body))
           : undefined;
       if (!rejected) {
         assertOk(res);

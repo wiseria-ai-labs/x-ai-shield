@@ -2,7 +2,7 @@ import type { DiagnoseOptions, DiagnosisResult, PostInput } from '../shared/type
 import { BaseProvider, TunableRequest } from './base';
 import { ProviderError } from './errors';
 import { parseBody, trimSlash } from './http';
-import { parseResults } from './parse';
+import { parseReply } from './parse';
 import { systemPrompt, userPrompt } from './prompt';
 
 interface ChatResponse {
@@ -43,6 +43,6 @@ export class OpenAICompatibleProvider extends BaseProvider {
     const content = (parseBody(res) as ChatResponse | null)?.choices?.[0]?.message?.content;
     const text = Array.isArray(content) ? content.map((p) => p.text ?? '').join('') : content;
     if (!text) throw new ProviderError('invalidResponse');
-    return parseResults(text, posts, opts.language);
+    return parseReply(text, posts, opts.language);
   }
 }

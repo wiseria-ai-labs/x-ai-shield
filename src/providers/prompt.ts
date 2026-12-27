@@ -58,7 +58,15 @@ export function systemPrompt(lang: Lang): string {
   return SYSTEM_PROMPT.replace('{{REASON_LANGUAGE_RULE}}', REASON_RULE[lang]);
 }
 
+/**
+ * Posts are numbered 1, 2, … for the model. Real ids exceed 2^53, so one that
+ * comes back as a JSON number would be rounded beyond recognition.
+ */
+export function withLocalIds(posts: PostInput[]): PostInput[] {
+  return posts.map((post, i) => ({ ...post, postId: String(i + 1) }));
+}
+
 /** Compact JSON payload; undefined fields are dropped by JSON.stringify. */
 export function userPrompt(posts: PostInput[]): string {
-  return JSON.stringify({ posts });
+  return JSON.stringify({ posts: withLocalIds(posts) });
 }

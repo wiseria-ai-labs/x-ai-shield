@@ -2,13 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configProblem, originPattern } from '../src/providers/config';
 import { PROVIDER_META } from '../src/providers/meta';
 import { chatCompletionsUrl } from '../src/providers/openai';
-import { cleanReason, parseResults } from '../src/providers/parse';
+import { cleanReason, parseReply, parseResults } from '../src/providers/parse';
 import { createProvider } from '../src/providers/registry';
 import { post, result } from './helpers';
 
 const KEY = 'sk-secret-123';
 const posts = [post('1890123456789012345'), post('2')];
 const good = { results: posts.map((p, i) => result(p.postId, i ? 10 : 88)) };
+/** What a language model answers: posts are numbered from 1 within the batch. */
+const local = { results: posts.map((_, i) => result(String(i + 1), i ? 10 : 88)) };
 
 function mockFetch(...replies: { status?: number; body: unknown; headers?: Record<string, string> }[]) {
   const fn = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
@@ -39,7 +41,7 @@ const chatReply = (content: string) => ({ choices: [{ message: { content } }] })
 
 describe('Gemini', () => {
   it('builds a structured-output request with the key in a header only', async () => {
-    const f = mockFetch({ body: geminiReply(JSON.stringify(good)) });
+    const f = mockFetch({ body: geminiReply(JSON.stringify(local)) });
     const out = await gemini().diagnoseBatch(posts, { language: 'zh' });
     const { url, headers, body, init } = f.call();
     expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
@@ -54,14 +56,15 @@ describe('Gemini', () => {
     });
     expect(body.systemInstruction.parts[0].text).toContain('Simplified Chinese');
     expect(body.systemInstruction.parts[0].text).not.toContain('{{');
-    expect(JSON.parse(body.contents[0].parts[0].text).posts[0]).toMatchObject({ postId: posts[0]!.postId });
+    expect(JSON.parse(body.contents[0].parts[0].text).posts.map((p: { postId: string }) => p.postId)).toEqual(['1', '2']);
+    expect(init.body).not.toContain(posts[0]!.postId);
     expect(out).toEqual(good.results);
   });
 
   it('uses the parameters each model family accepts', async () => {
     const f = mockFetch(
-      { body: geminiReply(JSON.stringify(good)) },
-      { body: geminiReply(JSON.stringify(good)) },
+      { body: geminiReply(JSON.stringify(local)) },
+      { body: geminiReply(JSON.stringify(local)) },
     );
     await gemini('gemini-3.5-flash-lite').diagnoseBatch(posts);
     await gemini('gemini-2.5-pro').diagnoseBatch(posts);
@@ -72,7 +75,7 @@ describe('Gemini', () => {
 
   it('skips thought parts and rejects blocked replies', async () => {
     mockFetch(
-      { body: { candidates: [{ content: { parts: [{ text: 'hmm', thought: true }, { text: JSON.stringify(good) }] } }] } },
+      { body: { candidates: [{ content: { parts: [{ text: 'hmm', thought: true }, { text: JSON.stringify(local) }] } }] } },
       { body: { promptFeedback: { blockReason: 'SAFETY' } } },
     );
     expect(await gemini().diagnoseBatch(posts)).toHaveLength(2);
@@ -91,7 +94,7 @@ describe('Gemini', () => {
 
 describe('OpenAI-compatible', () => {
   it('builds a JSON-mode chat request', async () => {
-    const f = mockFetch({ body: chatReply('```json\n' + JSON.stringify(good) + '\n```') });
+    const f = mockFetch({ body: chatReply('```json\n' + JSON.stringify(local) + '\n```') });
     const out = await openai().diagnoseBatch(posts, { language: 'en' });
     const { url, headers, body } = f.call();
     expect(url).toBe('https://api.openai.com/v1/chat/completions');
@@ -113,8 +116,8 @@ describe('OpenAI-compatible', () => {
     const f = mockFetch(
       { status: 400, body: { error: { message: "Unsupported value: 'temperature'" } } },
       { status: 400, body: { error: { message: 'response_format is not supported' } } },
-      { body: chatReply(JSON.stringify(good)) },
-      { body: chatReply(JSON.stringify(good)) },
+      { body: chatReply(JSON.stringify(local)) },
+      { body: chatReply(JSON.stringify(local)) },
     );
     const provider = openai();
     await provider.diagnoseBatch(posts);
@@ -132,7 +135,7 @@ describe('OpenAI-compatible', () => {
   });
 
   it('omits the auth header without a key', async () => {
-    const f = mockFetch({ body: chatReply(JSON.stringify(good)) });
+    const f = mockFetch({ body: chatReply(JSON.stringify(local)) });
     await openai('').diagnoseBatch(posts);
     expect(f.call().headers).not.toHaveProperty('Authorization');
   });
@@ -166,6 +169,24 @@ describe('failures', () => {
   it('reads Retry-After', async () => {
     mockFetch({ status: 429, body: '', headers: { 'retry-after': '4' } });
     await expect(openai().diagnoseBatch(posts)).rejects.toMatchObject({ retryAfterMs: 4000 });
+  });
+
+  it('drops a rejected parameter in every batch that was already under way', async () => {
+    const sent: Record<string, unknown>[] = [];
+    let release!: () => void;
+    const both = new Promise<void>((r) => (release = r));
+    vi.stubGlobal('fetch', async (_: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as Record<string, unknown>;
+      if (sent.push(body) === 2) release();
+      await both;
+      return 'temperature' in body
+        ? new Response("Unsupported value: 'temperature'", { status: 400 })
+        : new Response(JSON.stringify(chatReply(JSON.stringify(local))));
+    });
+    const provider = openai();
+    const out = await Promise.all([provider.diagnoseBatch(posts), provider.diagnoseBatch(posts)]);
+    expect(out).toEqual([good.results, good.results]);
+    expect(sent.map((b) => 'temperature' in b)).toEqual([true, true, false, false]);
   });
 
   it('distinguishes network errors from timeouts', async () => {
@@ -228,6 +249,21 @@ describe('parseResults', () => {
     expect(r!.signals).toEqual(['en_thread_boi', 'low_info_filler', 'zh_ai_cadence', 'en_reply_bot']);
     expect(Array.from(cleanReason('长'.repeat(40), 'zh'))).toHaveLength(24);
     expect(cleanReason('a'.repeat(80), 'en')).toHaveLength(60);
+  });
+
+  it('maps numbered answers back, even when the model returns numbers', () => {
+    const items = [{ postId: 2, score: 5 }, { postId: 1, score: 90 }, { postId: 3, score: 1 }, { postId: 0, score: 1 }];
+    const out = parseReply(JSON.stringify({ results: items }), posts, 'zh');
+    expect(out.map((r) => [r.postId, r.score])).toEqual([['2', 5], [posts[0]!.postId, 90]]);
+  });
+
+  it.each([
+    ['one item', 'Result: [{"postId":"2","score":5}]', 1],
+    ['several items', `Result: ${JSON.stringify(good.results)} Done.`, 2],
+    ['a bracket in the prose', `See [1]: ${JSON.stringify(good)}`, 2],
+    ['a bare array', JSON.stringify(good.results), 2],
+  ])('finds an array with %s', (_, text, count) => {
+    expect(parseResults(text, posts, 'zh')).toHaveLength(count);
   });
 
   it('finds JSON wrapped in prose and rejects garbage', () => {
