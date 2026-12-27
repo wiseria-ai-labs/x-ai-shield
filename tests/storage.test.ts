@@ -3,6 +3,8 @@ import { ACCOUNT_TTL_MS, AccountStats } from '../src/background/accountStats';
 import { DailyStats } from '../src/background/dailyStats';
 import { POST_TTL_MS, PostCache } from '../src/background/postCache';
 import { normalizeHandle } from '../src/shared/handles';
+import { configProblem } from '../src/providers/config';
+import { providerMeta } from '../src/providers/meta';
 import { normalizeLists, normalizeSettings } from '../src/shared/settings';
 import { effectiveVerdict } from '../src/shared/verdict';
 import { MemoryKV, result } from './helpers';
@@ -250,6 +252,67 @@ describe('settings', () => {
     // Saving and loading again changes nothing.
     expect(normalizeSettings(s)).toEqual(s);
   });
+  describe('providers after an upgrade from v0.1.2', () => {
+    const SESSION = [{ name: 'x-opencode-session', value: 'ses_00000000-test' }, { name: 'X-Team', value: 'a' }];
+    const untouched = {
+      gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiKey: '', model: 'gemini-2.5-flash' },
+      openai_compatible: { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'deepseek-v4.1-flash-fast', headers: [] as object[] },
+      custom_api: { baseUrl: '', apiKey: '', model: '' },
+    };
+    /** What v0.1.2 wrote: always all three providers. */
+    const v012 = (activeProvider: string, providers: Partial<typeof untouched> = {}) => ({
+      enabled: true, autoScan: true, mode: 'fold', threshold: 75, rubricVersion: 2, reasonLang: 'en',
+      escalationEnabled: true, escalationThreshold: 3, activeProvider, providers: { ...untouched, ...providers },
+    });
+    const upgraded = (stored: object) => {
+      const s = normalizeSettings(stored);
+      expect(normalizeSettings(JSON.parse(JSON.stringify(s)))).toEqual(s);
+      expect(normalizeSettings(stored)).toEqual(s);
+      return s;
+    };
+
+    it('keeps an active Gemini', () => {
+      const gemini = { baseUrl: 'https://proxy.test/v1beta', apiKey: 'test-gemini', model: 'gemini-x' };
+      const s = upgraded(v012('gemini', { gemini }));
+      expect([s.activeProvider, s.providers.gemini]).toEqual(['gemini', gemini]);
+      expect([s.threshold, s.mode, s.reasonLang]).toEqual([75, 'fold', 'en']);
+    });
+
+    it('keeps an active OpenCode Go setup with its key, model, URL and headers', () => {
+      const openai_compatible = {
+        baseUrl: 'https://opencode.ai/inference/go/openai/v1/chat/completions', apiKey: 'test-oc', model: 'glm-x', headers: SESSION,
+      };
+      const s = upgraded(v012('openai_compatible', { openai_compatible }));
+      expect([s.activeProvider, s.providers.openai_compatible]).toEqual(['openai_compatible', openai_compatible]);
+      expect(providerMeta('openai_compatible')).toMatchObject({ group: 'custom', protocol: 'openai' });
+      expect(configProblem(s.activeProvider, s.providers.openai_compatible!)).toBeNull();
+      // The new preset starts out empty; nothing is copied behind the user's back.
+      expect(s.providers.opencode_go).toMatchObject({ apiKey: '', headers: [] });
+    });
+
+    it('keeps an active hosted API, and an inactive setup next to it', () => {
+      const custom_api = { baseUrl: 'https://h.test/v1/diagnose', apiKey: 'test-h', model: 'v2' };
+      const openai_compatible = { ...untouched.openai_compatible, apiKey: 'test-openai' };
+      const s = upgraded(v012('custom_api', { custom_api, openai_compatible }));
+      expect([s.activeProvider, s.providers.custom_api]).toEqual(['custom_api', { ...custom_api, headers: [] }]);
+      expect(s.providers.openai_compatible).toEqual(openai_compatible);
+    });
+
+    it('clears defaults the user never touched, but not an active provider', () => {
+      expect(upgraded(v012('gemini')).providers.openai_compatible).toEqual({ baseUrl: '', apiKey: '', model: '', headers: [] });
+      expect(upgraded(v012('openai_compatible')).providers.openai_compatible).toEqual(untouched.openai_compatible);
+      const { headers: _, ...v010 } = untouched.openai_compatible;
+      expect(upgraded(v012('gemini', { openai_compatible: { ...v010, model: '', apiKey: 'k' } as never })).providers.openai_compatible)
+        .toMatchObject({ baseUrl: 'https://api.openai.com/v1', apiKey: 'k', model: 'deepseek-v4.1-flash-fast' });
+    });
+
+    it('leaves alone what is saved afterwards, even if it equals an old default', () => {
+      const first = upgraded(v012('gemini'));
+      const providers = { ...first.providers, openai_compatible: untouched.openai_compatible as never };
+      expect(upgraded({ ...first, providers }).providers.openai_compatible).toEqual(untouched.openai_compatible);
+    });
+  });
+
   it('repairs invalid values', () => {
     const s = normalizeSettings({ mode: 'x', threshold: 999, escalationThreshold: 0, activeProvider: 'nope' });
     expect([s.mode, s.threshold, s.escalationThreshold, s.activeProvider]).toEqual(['badge', 95, 2, 'gemini']);

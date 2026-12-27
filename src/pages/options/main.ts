@@ -1,20 +1,47 @@
 import { configProblem, originPattern } from '../../providers/config';
 import { checkHeaders, type HeaderIssue } from '../../providers/headers';
-import { PROVIDER_META, providerMeta } from '../../providers/meta';
-import { applyOpenCodeGo } from '../../providers/presets';
+import { listsModels, PROVIDER_META, providerMeta, type ProviderMeta } from '../../providers/meta';
+import { withSession } from '../../providers/presets';
 import { h } from '../../shared/dom';
 import { normalizeHandle } from '../../shared/handles';
 import { errorText, t, type StringKey } from '../../shared/i18n';
 import { send } from '../../shared/messages';
 import { ESCALATION } from '../../shared/settings';
-import type { AccountAction, CustomHeader, Dashboard, DisplayMode, ErrorCode, Lang, ProviderConfig, Settings } from '../../shared/types';
+import type { AccountAction, CustomHeader, Dashboard, DisplayMode, ErrorCode, Lang, ModelListResult, ProviderConfig, Settings } from '../../shared/types';
 import { field, segmented, thresholdSlider, toggle } from '../controls';
 
 const app = document.getElementById('app')!;
 let lang: Lang | undefined;
 let refresh: (d: Dashboard) => void = () => undefined;
 /** Unsaved provider edits; outside build() so that changing the language keeps them. */
-let form: { selected: string; drafts: Record<string, ProviderConfig>; models: Record<string, string[]> } | undefined;
+let form: ProviderForm | undefined;
+
+type Group = ProviderMeta['group'];
+
+interface ProviderForm {
+  selected: string;
+  /** The provider each group returns to. */
+  last: Record<Group, string>;
+  drafts: Record<string, ProviderConfig>;
+  models: Record<string, string[]>;
+  /** Number of the latest model request per provider; answers to earlier ones are ignored. */
+  requests: Record<string, number>;
+}
+
+function newForm({ activeProvider, providers }: Settings): ProviderForm {
+  const configured = (id: string) => !!(providers[id]!.apiKey || (!providerMeta(id)!.defaultBaseUrl && providers[id]!.baseUrl));
+  const first = (group: Group) => {
+    const ids = PROVIDER_META.filter((m) => m.group === group).map((m) => m.id);
+    return ids.find((id) => id === activeProvider) ?? ids.find(configured) ?? ids[0]!;
+  };
+  return {
+    selected: activeProvider,
+    last: { preset: first('preset'), custom: first('custom') },
+    drafts: structuredClone(providers),
+    models: {},
+    requests: {},
+  };
+}
 
 function show(d: Dashboard): void {
   if (d.settings.reasonLang !== lang) {
@@ -53,7 +80,7 @@ function btn(label: string, onClick: () => void, className = 'btn'): HTMLButtonE
 
 function providerSection(settings: Settings, l: Lang): HTMLElement {
   // Edits stay in these drafts until saved; each provider keeps its own values.
-  const edit = (form ??= { selected: settings.activeProvider, drafts: structuredClone(settings.providers), models: {} });
+  const edit = (form ??= newForm(settings));
 
   const input = (id: string, type = 'text') =>
     h('input', { id, type, class: 'text', autocomplete: 'off', spellcheck: 'false' });
@@ -110,15 +137,6 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     h('span', {}, t(l, 'provider.headers')),
     headerList,
   );
-  const presetField = field(
-    t(l, 'provider.preset'),
-    btn(t(l, 'provider.preset.openCodeGo'), () => {
-      edit.drafts[edit.selected] = applyOpenCodeGo(edit.drafts[edit.selected]!);
-      delete edit.models[edit.selected];
-      load();
-    }),
-  );
-
   // Not a datalist: that only offers what matches the text already in the field.
   const modelList = h('select', { 'aria-label': t(l, 'provider.models') });
   modelList.addEventListener('change', () => {
@@ -133,19 +151,28 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
   };
 
   const load = () => {
-    const meta = providerMeta(edit.selected)!;
-    const draft = edit.drafts[edit.selected]!;
+    const { selected } = edit;
+    const meta = providerMeta(selected)!;
+    const draft = (edit.drafts[selected] = withSession(selected, edit.drafts[selected]!));
+    edit.last[meta.group] = selected;
+    group.set(meta.group);
+    for (const id of ['preset', 'custom'] as const) {
+      choices[id].set(selected);
+      rows[id].hidden = id !== meta.group;
+    }
     baseUrl.value = draft.baseUrl;
-    baseUrl.placeholder = meta.baseUrlPlaceholder ? t(l, meta.baseUrlPlaceholder) : meta.defaultBaseUrl;
+    baseUrl.placeholder = meta.baseUrlPlaceholder ?? meta.defaultBaseUrl;
     apiKey.value = draft.apiKey;
     model.value = draft.model;
-    model.placeholder = meta.modelPlaceholder ? t(l, meta.modelPlaceholder) : meta.defaultModel;
-    headersField.hidden = presetField.hidden = !meta.customHeaders;
-    fetchModels.hidden = !meta.listsModels;
+    model.placeholder =
+      meta.defaultModel || t(l, meta.modelRequired ? 'provider.modelPlaceholder' : 'provider.modelPlaceholder.optional');
+    headersField.hidden = !meta.customHeaders;
+    refreshModels.hidden = !listsModels(meta);
     showHeaders();
     showModels();
     setRevealed(false);
     report('');
+    autoLoadModels();
   };
   const sync = () => {
     const draft = edit.drafts[edit.selected]!;
@@ -155,21 +182,28 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     showModels();
   };
   for (const el of [baseUrl, apiKey, model]) el.addEventListener('input', sync);
+  baseUrl.addEventListener('change', () => autoLoadModels());
+  apiKey.addEventListener('change', () => autoLoadModels(true));
 
-  /** The form as it would be saved, or undefined after pointing out a header that cannot be sent. */
-  const read = (): ProviderConfig | undefined => {
-    const meta = providerMeta(edit.selected)!;
-    const { headers, issues } = checkHeaders(edit.drafts[edit.selected]!.headers);
-    if (issues.length) {
-      for (const { index } of issues) headerList.children[index]!.setAttribute('data-invalid', '');
-      return void report(issueText(issues[0]!), 'bad');
-    }
-    return {
-      baseUrl: baseUrl.value.trim() || meta.defaultBaseUrl,
-      apiKey: apiKey.value.trim(),
-      model: model.value.trim() || meta.defaultModel,
+  /** A draft as it would be saved, and the headers that cannot be. */
+  const configOf = (id: string): { config: ProviderConfig; issues: HeaderIssue[] } => {
+    const meta = providerMeta(id)!;
+    const draft = edit.drafts[id]!;
+    const { headers, issues } = checkHeaders(draft.headers);
+    const config = {
+      baseUrl: draft.baseUrl.trim() || meta.defaultBaseUrl,
+      apiKey: draft.apiKey.trim(),
+      model: draft.model.trim() || meta.defaultModel,
       ...(meta.customHeaders ? { headers } : {}),
     };
+    return { config, issues };
+  };
+  /** The form as it would be saved, or undefined after pointing out a header that cannot be sent. */
+  const read = (): ProviderConfig | undefined => {
+    const { config, issues } = configOf(edit.selected);
+    if (!issues.length) return config;
+    for (const { index } of issues) headerList.children[index]!.setAttribute('data-invalid', '');
+    return void report(issueText(issues[0]!), 'bad');
   };
   const issueText = ({ kind, name }: HeaderIssue) =>
     t(l, `provider.headers.issue.${kind}`, { name: name || t(l, 'provider.headers.name') });
@@ -183,7 +217,30 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
 
   const save = btn(t(l, 'common.save'), () => void onSave(), 'btn primary');
   const test = btn(t(l, 'provider.testConnection'), () => void onTest());
-  const fetchModels = btn(t(l, 'provider.fetchModels'), () => void onFetchModels());
+  const refreshModels = btn(t(l, 'provider.refreshModels'), () => void onRefreshModels());
+
+  /** Asks for the model list and offers it. Only ever fills the list, never the model field. */
+  const fetchModels = async (id: string, config: ProviderConfig): Promise<ModelListResult> => {
+    const request = (edit.requests[id] = (edit.requests[id] ?? 0) + 1);
+    const result = await send({ type: 'page:listModels', providerId: id, config });
+    const current = request === edit.requests[id] && configOf(id).config.baseUrl === config.baseUrl;
+    if (result?.ok && current) {
+      edit.models[id] = result.models;
+      showModels();
+    }
+    return result ?? { ok: false, errorCode: 'network' };
+  };
+  /**
+   * Runs without a click, so it must neither prompt nor complain: the background
+   * turns it down when host access is missing, and the refresh button explains why.
+   */
+  const autoLoadModels = (again = false) => {
+    const { selected } = edit;
+    if (!listsModels(providerMeta(selected)!) || (edit.models[selected] && !again)) return;
+    const { config, issues } = configOf(selected);
+    if (issues.length || configProblem(selected, { ...config, model: '-' })) return;
+    fetchModels(selected, config).catch(() => undefined);
+  };
 
   const onSave = async () => {
     const { selected } = edit;
@@ -196,6 +253,8 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     await patch({ activeProvider: selected, providers: { [selected]: config } });
     if (problem) report(errorText(l, problem), 'bad');
     else report(t(l, 'common.saved'), 'ok');
+    // Access to the host may have been granted just now.
+    if (edit.selected === selected) autoLoadModels();
   };
 
   /** Runs a request with the unsaved form. `ask` resolves to the message to show; `failed` words an error. */
@@ -232,29 +291,47 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
       return ok ? { ok: t(l, 'provider.testOk', { ms: latencyMs }) } : error;
     });
 
-  const onFetchModels = () =>
+  const onRefreshModels = () =>
     probe(
-      fetchModels,
-      ['provider.fetchingModels', 'provider.fetchModelsFail'],
+      refreshModels,
+      ['provider.loadingModels', 'provider.loadModelsFail'],
       async (providerId, config) => {
-        const r = await send({ type: 'page:listModels', providerId, config });
+        const r = await fetchModels(providerId, config);
         if (!r.ok) return { errorCode: r.errorCode, errorMessage: r.errorMessage };
-        edit.models[providerId] = r.models;
-        showModels();
         return { ok: t(l, 'provider.modelCount', { count: r.models.length }) };
       },
       'modelRequired',
     );
 
-  const type = segmented(
-    t(l, 'provider.type'),
-    PROVIDER_META.map((m) => ({ value: m.id, label: t(l, m.label) })),
-    edit.selected,
-    (id) => {
-      edit.selected = id;
-      load();
-    },
+  const select = (id: string) => {
+    edit.selected = id;
+    load();
+  };
+  const group = segmented<Group>(
+    t(l, 'options.section.provider'),
+    [
+      { value: 'preset', label: t(l, 'provider.group.presets') },
+      { value: 'custom', label: t(l, 'provider.customApi') },
+    ],
+    providerMeta(edit.selected)!.group,
+    (id) => select(edit.last[id]),
   );
+  const choice = (id: Group, label: StringKey, name: (m: ProviderMeta) => StringKey) =>
+    segmented(
+      t(l, label),
+      PROVIDER_META.filter((m) => m.group === id).map((m) => ({ value: m.id, label: t(l, name(m)) })),
+      edit.selected,
+      select,
+    );
+  const choices = {
+    preset: choice('preset', 'provider.select', (m) => m.label),
+    custom: choice('custom', 'provider.protocol', (m) => `provider.protocol.${m.protocol}`),
+  };
+  choices.preset.el.classList.add('grid');
+  const rows = {
+    preset: field(t(l, 'provider.select'), choices.preset.el),
+    custom: field(t(l, 'provider.protocol'), choices.custom.el),
+  };
   const labelled = (key: StringKey, forId: string, control: Node) =>
     h('div', { class: 'field' }, h('label', { for: forId }, t(l, key)), control);
 
@@ -263,11 +340,12 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     'section',
     { class: 'form' },
     h('h2', {}, t(l, 'options.section.provider')),
-    type.el,
-    presetField,
+    group.el,
+    rows.preset,
+    rows.custom,
     labelled('provider.baseUrl', 'baseUrl', baseUrl),
     labelled('provider.apiKey', 'apiKey', h('div', { class: 'with-button' }, apiKey, reveal)),
-    labelled('provider.model', 'model', h('div', { class: 'with-button' }, h('div', { class: 'combo' }, model, modelList), fetchModels)),
+    labelled('provider.model', 'model', h('div', { class: 'with-button' }, h('div', { class: 'combo' }, model, modelList), refreshModels)),
     headersField,
     h('div', { class: 'actions' }, save, test, status),
   );

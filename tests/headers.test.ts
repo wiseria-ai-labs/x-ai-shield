@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { configProblem } from '../src/providers/config';
 import { checkHeaders, requestHeaders } from '../src/providers/headers';
-import { applyOpenCodeGo } from '../src/providers/presets';
+import { withSession } from '../src/providers/presets';
 import { defaultSettings, normalizeSettings } from '../src/shared/settings';
 import type { CustomHeader, ProviderConfig } from '../src/shared/types';
 
@@ -50,6 +50,14 @@ describe('requestHeaders', () => {
     expect(requestHeaders(config({ headers, apiKey: '' }))).toEqual({ authorization: 'Basic abc', 'X-A': '1' });
   });
 
+  it.each(['x-api-key', 'x-goog-api-key'] as const)('puts the key in %s, once, and lets no custom header replace it', (auth) => {
+    const headers = [h(auth.toUpperCase(), 'mine'), h('Authorization', 'Bearer proxy'), h('Anthropic-Version', '1999-01-01')];
+    expect(requestHeaders(config({ headers }), auth, { 'anthropic-version': 'v' })).toEqual({
+      Authorization: 'Bearer proxy', 'anthropic-version': 'v', [auth]: 'k',
+    });
+    expect(requestHeaders(config({ headers: headers.slice(0, 1), apiKey: '' }), auth)).toEqual({ [auth.toUpperCase()]: 'mine' });
+  });
+
   it('never passes on an invalid or reserved header', () => {
     expect(requestHeaders(config({ apiKey: '', headers: [h('Content-Type', 'x'), h('X-A', 'a\r\nb')] }))).toEqual({});
   });
@@ -58,8 +66,8 @@ describe('requestHeaders', () => {
 describe('settings', () => {
   const openai = (stored: object) => normalizeSettings({ providers: { openai_compatible: stored } }).providers.openai_compatible!;
 
-  it('defaults to the OpenCode model and no headers', () => {
-    expect(defaultSettings().providers.openai_compatible).toMatchObject({ model: 'deepseek-v4.1-flash-fast', headers: [] });
+  it('starts out without headers', () => {
+    expect(defaultSettings().providers.openai_compatible).toEqual({ baseUrl: '', apiKey: '', model: '', headers: [] });
     expect(defaultSettings().providers.gemini).not.toHaveProperty('headers');
   });
 
@@ -90,17 +98,20 @@ describe('configProblem', () => {
   });
 });
 
-describe('OpenCode Go preset', () => {
-  it('fills the draft, renewing the session and nothing else', () => {
-    const before = config({ apiKey: 'mine', headers: [h('X-Opencode-Session', 'old'), h('X-A', '1')] });
-    const after = applyOpenCodeGo(before);
-    expect(after).toEqual({
-      baseUrl: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
-      apiKey: 'mine',
-      model: 'deepseek-v4.1-flash-fast',
-      headers: [h('X-A', '1'), h('x-opencode-session', expect.stringMatching(/^ses_[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/) as never)],
-    });
-    expect(applyOpenCodeGo(before).headers).not.toEqual(after.headers);
-    expect(before.headers).toHaveLength(2);
+describe('session header', () => {
+  const SESSION = expect.stringMatching(/^ses_[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/) as never;
+
+  it('is added for OpenCode Go only, keeping everything else', () => {
+    const before = config({ apiKey: 'mine', headers: [h('X-A', '1')] });
+    expect(withSession('opencode_go', before)).toEqual({ ...before, headers: [h('X-A', '1'), h('x-opencode-session', SESSION)] });
+    expect(before.headers).toHaveLength(1);
+    expect(withSession('openai_compatible', before)).toBe(before);
+  });
+
+  it('is never renewed', () => {
+    const own = config({ headers: [h(' X-Opencode-Session', 'mine')] });
+    expect(withSession('opencode_go', own)).toBe(own);
+    const generated = withSession('opencode_go', config());
+    expect(withSession('opencode_go', generated)).toBe(generated);
   });
 });

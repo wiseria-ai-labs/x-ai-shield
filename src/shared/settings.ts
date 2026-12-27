@@ -10,6 +10,10 @@ export const ESCALATION = { min: 2, max: 10, default: 3 } as const;
 const RUBRIC_VERSION = 2;
 /** Default on the first scale, stored by every save whether or not the user had chosen it. */
 const OLD_DEFAULT_THRESHOLD = 75;
+/** Settings saved before v0.2.0 have none. */
+const PROVIDERS_VERSION = 2;
+/** What v0.1.x stored for the OpenAI-compatible provider until the user changed it. */
+const OLD_OPENAI: ProviderConfig = { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'deepseek-v4.1-flash-fast', headers: [] };
 const MODES: DisplayMode[] = ['badge', 'fold', 'hide'];
 
 export function defaultSettings(): Settings {
@@ -22,6 +26,7 @@ export function defaultSettings(): Settings {
     reasonLang: 'zh',
     escalationEnabled: true,
     escalationThreshold: ESCALATION.default,
+    providersVersion: PROVIDERS_VERSION,
     activeProvider: 'gemini',
     providers: Object.fromEntries(
       PROVIDER_META.map((m) => [
@@ -46,14 +51,39 @@ function threshold(s: Partial<Record<keyof Settings, unknown>>): number {
   return outdated ? THRESHOLD.default : int(s.threshold, THRESHOLD);
 }
 
+type StoredConfigs = Record<string, Partial<ProviderConfig> | undefined>;
+
+/**
+ * v0.1.x had three providers: `gemini`, `openai_compatible` and `custom_api`.
+ * All keep their id, so keys, headers and the active choice carry over as they
+ * are; the latter two now appear as protocols of the Custom API. Only an
+ * untouched `openai_compatible` is dropped: its old defaults, OpenAI's address
+ * with an OpenCode model, would look like something the user had entered.
+ */
+function migrateProviders(stored: StoredConfigs, active: unknown): StoredConfigs {
+  const { openai_compatible: old, ...rest } = stored;
+  if (!old || typeof old !== 'object') return stored;
+  // Blank fields meant the old defaults, which are no longer the current ones.
+  const config = {
+    ...old,
+    baseUrl: str(old.baseUrl, '') || OLD_OPENAI.baseUrl,
+    model: str(old.model, '') || OLD_OPENAI.model,
+  };
+  const untouched =
+    active !== 'openai_compatible' &&
+    config.baseUrl === OLD_OPENAI.baseUrl &&
+    config.model === OLD_OPENAI.model &&
+    !str(old.apiKey, '') &&
+    !checkHeaders(old.headers).headers.length;
+  return untouched ? rest : { ...rest, openai_compatible: config };
+}
+
 /** Coerce anything read from storage or a message into valid settings. */
 export function normalizeSettings(raw: unknown): Settings {
   const d = defaultSettings();
   const s = (raw && typeof raw === 'object' ? raw : {}) as Partial<Record<keyof Settings, unknown>>;
-  const stored = (s.providers && typeof s.providers === 'object' ? s.providers : {}) as Record<
-    string,
-    Partial<ProviderConfig> | undefined
-  >;
+  const saved = (s.providers && typeof s.providers === 'object' ? s.providers : {}) as StoredConfigs;
+  const stored = s.providersVersion === PROVIDERS_VERSION ? saved : migrateProviders(saved, s.activeProvider);
   const providers: Settings['providers'] = {};
   for (const [id, def] of Object.entries(d.providers)) {
     providers[id] = {
@@ -72,6 +102,7 @@ export function normalizeSettings(raw: unknown): Settings {
     reasonLang: s.reasonLang === 'en' ? 'en' : 'zh',
     escalationEnabled: bool(s.escalationEnabled, d.escalationEnabled),
     escalationThreshold: int(s.escalationThreshold, ESCALATION),
+    providersVersion: PROVIDERS_VERSION,
     activeProvider: providerMeta(str(s.activeProvider, '')) ? (s.activeProvider as string) : d.activeProvider,
     providers,
   };

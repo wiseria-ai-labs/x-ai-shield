@@ -66,6 +66,14 @@ h2 {
   align-items: flex-start;
 }
 
+.field:has(> .grid) {
+  align-items: flex-start;
+}
+
+.field:has(> .grid) > :first-child {
+  line-height: 32px;
+}
+
 .field.multiline > :first-child {
   line-height: 34px;
 }
@@ -137,6 +145,16 @@ h2 {
 
 .form .segmented {
   flex: 1;
+}
+
+/* Too many choices for one line. */
+.segmented.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+}
+
+.segmented.grid label {
+  padding-inline: 4px;
 }
 
 .with-button {

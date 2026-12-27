@@ -1,8 +1,8 @@
-import { h, shieldIcon } from '../shared/dom';
+import { h, shieldIcon, type ShieldGlyph } from '../shared/dom';
 import { STYLES } from './styles';
-import type { ChipModel } from './state';
+import type { ChipModel, ShieldModel, ShieldState } from './state';
 
-export type HostKind = 'chip' | 'bar' | 'shield' | 'popover' | 'toast';
+export type HostKind = 'collapse' | 'bar' | 'shield' | 'popover' | 'toast';
 
 let sheet: CSSStyleSheet | undefined;
 
@@ -69,13 +69,8 @@ function chip(model: ChipModel, onClick: () => void): HTMLButtonElement {
   return el;
 }
 
-export function chipRow(model: ChipModel, on: { open(): void; collapse(): void }): HTMLElement {
-  return h(
-    'div',
-    { class: 'row' },
-    chip(model, on.open),
-    model.collapse ? button('link', model.collapse, on.collapse) : null,
-  );
+export function collapseRow(label: string, onClick: () => void): HTMLElement {
+  return h('div', { class: 'row' }, button('link', label, onClick));
 }
 
 export function foldBar(
@@ -94,8 +89,24 @@ export function foldBar(
   );
 }
 
-export function shieldButton(label: string, onClick: () => void): HTMLElement {
-  const el = button('shield', '', onClick, { title: label, 'aria-label': label });
-  el.append(shieldIcon(17));
+const SHIELD_GLYPHS: Record<ShieldState, ShieldGlyph | undefined> = {
+  idle: undefined,
+  scanning: 'dots',
+  human: 'check',
+  uncertain: 'question',
+  ai: 'exclamation',
+  blocked: 'cross',
+  trusted: 'star',
+  error: 'slash',
+};
+
+export function shieldButton({ state, label, details }: ShieldModel, onClick: () => void): HTMLElement {
+  const el = button('shield', '', onClick, {
+    title: label,
+    'aria-label': label,
+    'data-state': state,
+    ...(details ? { 'aria-haspopup': 'dialog' } : {}),
+  });
+  el.append(shieldIcon(18, SHIELD_GLYPHS[state]));
   return el;
 }

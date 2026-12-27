@@ -517,6 +517,27 @@ describe('ShieldService', () => {
     });
   });
 
+  it('goes on with an active v0.1.2 OpenAI-compatible provider and persists it on the next change', async () => {
+    const config = {
+      baseUrl: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
+      apiKey: 'test-oc',
+      model: 'glm-x',
+      headers: [{ name: 'x-opencode-session', value: 'ses_test' }],
+    };
+    const kv = new MemoryKV();
+    kv.data.set('settings', JSON.stringify({ rubricVersion: 2, activeProvider: 'openai_compatible', providers: { openai_compatible: config } }));
+    const asked: string[] = [];
+    const s = setup({ kv, hasAccess: async (origin) => !!asked.push(origin) });
+    await s.scan(req('1'));
+    await s.settle();
+    expect(s.results()[0]).toMatchObject({ status: 'result', record: { source: 'openai_compatible', model: 'glm-x' } });
+    expect(s.provider.keys).toEqual(['test-oc']);
+    expect(new Set(asked)).toEqual(new Set(['https://opencode.ai/*']));
+    await s.set({ mode: 'fold' });
+    const { settings } = await setup({ kv }).dashboard();
+    expect([settings.activeProvider, settings.providers.openai_compatible]).toEqual(['openai_compatible', config]);
+  });
+
   describe('model list', () => {
     const config: ProviderConfig = { baseUrl: 'https://o.test/v1', apiKey: 'k', model: '', headers: [{ name: 'X-A', value: '1' }] };
     const list = (s: ReturnType<typeof setup>, over: Partial<ProviderConfig> = {}) =>

@@ -5,6 +5,11 @@
 > **分发方式**：仅内部/个人本地加载（Sideload，`chrome://extensions` 加载 `dist/`），**不发布**至 Chrome Web Store  
 > **核心定位**：面向中英双语 X（x.com / twitter.com）重度用户的个人 AI 生成内容 / AI Slop 实时诊断与过滤扩展；BYOK（自带 API Key）优先，诊断引擎采用可插拔接口层，为后续接入自建托管 API 留出零 UI 改动升级路径。
 
+> **v0.2.0 变更**（优先于下文的旧描述，详见 `README.md`）：
+> - 正文下方的诊断胶囊已移除；判定、诊断中、失败与名单状态统一显示在推文右上角的盾牌上，点击盾牌打开 Popover。折叠条与隐藏行为不变。
+> - Provider 分为「预设厂商」（OpenCode Go、OpenAI、Gemini、Anthropic、DeepSeek、xAI、OpenRouter）与「自定义 API」（OpenAI、Anthropic、Gemini、托管诊断四种协议）；模型列表自动读取。
+> - `settings.providers` 以 `src/providers/meta.ts` 中的 id 为键，并新增 `settings.providersVersion`。
+
 ---
 
 ## 1. 产品目标与核心原则

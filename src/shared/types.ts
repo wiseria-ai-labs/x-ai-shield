@@ -46,7 +46,8 @@ export type ModelListResult =
 
 /**
  * The only seam between the extension and any classifier. A hosted service is
- * added by implementing this and registering it in providers/registry.ts + meta.ts.
+ * added by implementing this and registering it in providers/registry.ts + meta.ts;
+ * one that speaks a known protocol only needs an entry in meta.ts.
  */
 export interface DiagnosisProvider {
   readonly id: string;
@@ -79,7 +80,10 @@ export interface Settings {
   reasonLang: Lang;
   escalationEnabled: boolean;
   escalationThreshold: number;
+  /** Layout of `providers`; see normalizeSettings. */
+  providersVersion: number;
   activeProvider: string;
+  /** By provider id (see providers/meta.ts). Each protocol of the Custom API is an entry of its own. */
   providers: Record<string, ProviderConfig>;
 }
 

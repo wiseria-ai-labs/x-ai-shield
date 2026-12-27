@@ -56,6 +56,10 @@ describe('Controller', () => {
   const card = (i = 0) => document.querySelectorAll('article')[i]!;
   const host = (kind: string, root: ParentNode = document) => root.querySelector<HTMLElement>(`[data-xas-host="${kind}"]`);
   const text = (kind: string, root?: ParentNode) => host(kind, root)?.shadowRoot!.querySelector('div,button')?.textContent;
+  const shield = (root?: ParentNode) => host('shield', root)?.shadowRoot!.querySelector<HTMLElement>('.shield');
+  /** State and tooltip of the shield. */
+  const status = (root?: ParentNode) => [shield(root)?.dataset.state, shield(root)?.title];
+  const AI = ['ai', 'AI 88% · 模板化对仗'];
   const click = (kind: string, selector: string, root?: ParentNode) =>
     host(kind, root)!.shadowRoot!.querySelector<HTMLElement>(selector)!.click();
   const scans = () => sent.flatMap((m) => (m.type === 'content:scan' ? m.requests : []));
@@ -63,30 +67,56 @@ describe('Controller', () => {
   const pushResult = (postId: string, r: DiagnosisRecord) =>
     controller.onPush({ type: 'push:results', items: [{ postId, status: 'result', record: r }] });
 
-  it('labels a post right below its text', async () => {
+  it('puts the verdict on the shield next to the post menu and nothing below the text', async () => {
     await start(timeline(tweet('1')));
-    expect(text('chip')).toBe('AI 88%模板化对仗');
-    expect(card().querySelector('[data-testid="tweetText"]')!.nextSibling).toBe(host('chip'));
+    expect(status()).toEqual(AI);
+    expect(shield()!.getAttribute('aria-label')).toBe('AI 88% · 模板化对仗');
+    expect(shield()!.textContent).toBe('');
     expect(host('shield')!.nextElementSibling!.getAttribute('data-testid')).toBe('caret');
+    expect(card().querySelector('[data-testid="tweetText"]')!.nextSibling).toBeNull();
+    expect(document.querySelectorAll('[data-xas-host]')).toHaveLength(1);
   });
 
-  it('puts the chip above the actions when there is no text', async () => {
-    await start(timeline(tweet('1', { html: undefined, media: 'photo' })));
-    expect(host('chip')!.nextElementSibling!.getAttribute('role')).toBe('group');
+  it('draws every state differently', async () => {
+    const marks = new Map<string, string>();
+    const note = () => marks.set(shield()!.dataset.state!, [...shield()!.querySelectorAll('.mark')].map((m) => m.getAttribute('d')).join());
+    await start(timeline(tweet('1')), { autoScan: false });
+    note();
+    answer = (r) => ({ postId: r.post.postId, status: 'pending' });
+    click('shield', 'button');
+    await vi.advanceTimersByTimeAsync(0);
+    note();
+    for (const score of [12, 60, 88]) {
+      pushResult('1', record(score));
+      note();
+    }
+    controller.setView({ ...VIEW, blocklist: ['alice'] });
+    note();
+    controller.setView({ ...VIEW, whitelist: ['alice'] });
+    note();
+    controller.deactivate();
+    answer = (r) => failed(r.post.postId, 'http');
+    await start(timeline(tweet('2')), { autoScan: false });
+    click('shield', 'button');
+    await vi.advanceTimersByTimeAsync(0);
+    note();
+    expect([...marks.keys()]).toEqual(['idle', 'scanning', 'human', 'uncertain', 'ai', 'blocked', 'trusted', 'error']);
+    expect(new Set(marks.values()).size).toBe(marks.size);
   });
 
   it('shows each verdict according to mode', async () => {
     const scores: Record<string, number> = { '1': 88, '2': 60, '3': 12 };
     answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(scores[r.post.postId]!) });
     await start(timeline(tweet('1'), tweet('2'), tweet('3')));
-    const chips = () => [0, 1, 2].map((i) => text('chip', card(i)));
+    const states = () => [0, 1, 2].map((i) => status(card(i)));
+    const verdicts = [AI, ['uncertain', '疑似 AI 60% · 模板化对仗'], ['human', '真人 · AI 12%']];
     const views = () => [0, 1, 2].map((i) => card(i).closest('[data-xas-view]')?.getAttribute('data-xas-view') ?? null);
-    expect(chips()).toEqual(['AI 88%模板化对仗', '疑似 AI 60%模板化对仗', '真人 · AI 12%']);
+    expect(states()).toEqual(verdicts);
     expect(views()).toEqual([null, null, null]);
 
     const before = sent.length;
     controller.setView({ ...VIEW, mode: 'fold' });
-    expect(chips()).toEqual([undefined, '疑似 AI 60%模板化对仗', undefined]);
+    expect(states()).toEqual(verdicts);
     expect(views()).toEqual(['folded', null, null]);
     expect(text('bar')).toBe('AI 88%模板化对仗@alice展开原文屏蔽账号');
 
@@ -95,7 +125,7 @@ describe('Controller', () => {
     expect(card(0).isConnected).toBe(true);
 
     controller.setView({ ...VIEW, threshold: 90 });
-    expect(chips()[0]).toBe('疑似 AI 88%模板化对仗');
+    expect(states()[0]).toEqual(['uncertain', '疑似 AI 88% · 模板化对仗']);
     expect(views()).toEqual([null, null, null]);
     expect(sent).toHaveLength(before);
   });
@@ -104,15 +134,27 @@ describe('Controller', () => {
     await start(timeline(tweet('1')), { mode: 'fold' });
     click('bar', 'button:nth-of-type(2)');
     expect(card().hasAttribute('data-xas-view')).toBe(false);
-    expect(text('chip')).toBe('AI 88%模板化对仗收起');
-    click('chip', '.link');
+    expect(text('collapse')).toBe('收起');
+    expect(card().querySelector('[data-testid="tweetText"]')!.nextSibling).toBe(host('collapse'));
+    expect(status()).toEqual(AI);
+    controller.setView(VIEW);
+    expect(host('collapse')).toBeNull();
+    controller.setView({ ...VIEW, mode: 'fold' });
+    click('collapse', '.link');
     expect(card().getAttribute('data-xas-view')).toBe('folded');
+    expect(host('collapse')).toBeNull();
+  });
+
+  it('puts the collapse link above the actions when there is no text', async () => {
+    await start(timeline(tweet('1', { html: undefined, media: 'photo' })), { mode: 'fold' });
+    click('bar', 'button:nth-of-type(2)');
+    expect(host('collapse')!.nextElementSibling!.getAttribute('role')).toBe('group');
   });
 
   it('never folds or hides the post a detail page is about', async () => {
     history.replaceState(null, '', '/alice/status/1');
     await start(timeline(tweet('1'), tweet('2')), { mode: 'hide' });
-    expect(text('chip', card(0))).toContain('AI 88%');
+    expect(status(card(0))).toEqual(AI);
     expect(card(1).closest('[data-xas-view="hidden"]')).not.toBeNull();
     expect(scans()[1]!.post).toMatchObject({ isReply: true, replyToText: LONG });
   });
@@ -120,7 +162,7 @@ describe('Controller', () => {
   it('follows a recycled node to its new post', async () => {
     answer = (r) => ({ postId: r.post.postId, status: 'pending' });
     await start(timeline(tweet('1')));
-    expect(text('chip')).toBe('诊断中…');
+    expect(status()).toEqual(['scanning', '诊断中…']);
     const node = card();
     const tmp = document.createElement('div');
     tmp.innerHTML = tweetHtml(tweet('2', { handle: 'bob' }));
@@ -130,10 +172,9 @@ describe('Controller', () => {
 
     // The answer for the post that used to be here must not land on the new one.
     pushResult('1', record(99));
-    expect(text('chip', node)).toBe('诊断中…');
+    expect(status(node)).toEqual(['scanning', '诊断中…']);
     pushResult('2', record(5));
-    expect(text('chip', node)).toBe('真人 · AI 5%');
-    expect(node.querySelectorAll('[data-xas-host="chip"]')).toHaveLength(1);
+    expect(status(node)).toEqual(['human', '真人 · AI 5%']);
     expect(node.querySelectorAll('[data-xas-host="shield"]')).toHaveLength(1);
   });
 
@@ -155,42 +196,53 @@ describe('Controller', () => {
     await settle();
     main.innerHTML = saved.replace(/<div data-xas-host[^>]*><\/div>/g, '');
     await vi.advanceTimersByTimeAsync(20);
-    expect(text('chip')).toContain('AI 88%');
+    expect(status()).toEqual(AI);
     await settle();
     expect(scans()).toHaveLength(1);
     expect(sent.filter((m) => m.type === 'content:touch')).toEqual([{ type: 'content:touch', postIds: ['1'] }]);
   });
 
-  it('re-attaches the chip when X re-renders the text', async () => {
+  it('re-attaches the shield when X re-renders the header', async () => {
     await start(timeline(tweet('1')));
-    card().querySelector('.text-wrap')!.innerHTML = `<div data-testid="tweetText">${LONG}</div>`;
+    host('shield')!.remove();
+    card().querySelector('.head')!.append(document.createElement('i'));
     await settle();
-    expect(text('chip')).toContain('AI 88%');
+    expect(status()).toEqual(AI);
     expect(scans()).toHaveLength(1);
   });
 
   it('diagnoses on demand with auto-scan off', async () => {
     await start(timeline(tweet('1', { html: 'gm' })), { autoScan: false });
     expect(sent).toEqual([]);
-    expect(host('chip')).toBeNull();
+    expect(status()).toEqual(['idle', '手动诊断']);
     answer = (r) => ({ postId: r.post.postId, status: 'pending' });
     click('shield', 'button');
     await vi.advanceTimersByTimeAsync(0);
     expect(scans()).toEqual([expect.objectContaining({ manual: true, force: false })]);
-    expect(text('chip')).toBe('诊断中…');
+    expect(status()).toEqual(['scanning', '诊断中…']);
+    // The request is under way; another click must not repeat it.
+    click('shield', 'button');
+    expect(scans()).toHaveLength(1);
     pushResult('1', record(20));
-    expect(text('chip')).toBe('真人 · AI 20%');
+    expect(status()).toEqual(['human', '真人 · AI 20%']);
   });
 
   it('stays silent about automatic failures but reports manual ones', async () => {
     answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'noApiKey' });
     await start(timeline(tweet('1')));
-    expect(host('chip')).toBeNull();
+    expect(status()).toEqual(['idle', '手动诊断']);
     click('shield', 'button');
     await vi.advanceTimersByTimeAsync(0);
-    expect(text('chip')).toBe('未配置 Key');
-    click('chip', '.chip');
+    expect(status()).toEqual(['error', '未配置 Key']);
+    click('shield', 'button');
     expect(sent.at(-1)).toEqual({ type: 'content:openOptions' });
+    // Once a key may be there, a click diagnoses again.
+    controller.setView({ ...VIEW, autoScan: false });
+    expect(status()).toEqual(['idle', '手动诊断']);
+    answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(88) });
+    click('shield', 'button');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status()).toEqual(AI);
   });
 
   it('explains a failure in the tooltip, as text', async () => {
@@ -199,13 +251,17 @@ describe('Controller', () => {
     await start(timeline(tweet('1')), { autoScan: false });
     click('shield', 'button');
     await vi.advanceTimersByTimeAsync(0);
-    expect(text('chip')).toBe('诊断失败请求被拒绝');
-    expect(host('chip')!.shadowRoot!.querySelector('.chip')!.getAttribute('title')).toBe(`请求被拒绝 · ${detail}`);
+    expect(status()).toEqual(['error', `诊断失败 · 请求被拒绝 · ${detail}`]);
+    expect(host('shield')!.shadowRoot!.querySelector('img')).toBeNull();
+    answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(88) });
+    click('shield', 'button');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status()).toEqual(AI);
   });
 
   it('explains a failed re-diagnosis in the open popover', async () => {
     await start(timeline(tweet('1')));
-    click('chip', '.chip');
+    click('shield', 'button');
     const failure = () => host('popover')!.shadowRoot!.querySelector('.failure');
     expect(failure()).toBeNull();
     answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'http', detail: 'HTTP 402 · <img src=x>', attempted: true });
@@ -235,7 +291,7 @@ describe('Controller', () => {
     expect(scans().length).toBeLessThan(12);
     answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(88) });
     await vi.advanceTimersByTimeAsync(31_000);
-    expect(text('chip')).toContain('AI 88%');
+    expect(status()).toEqual(AI);
   });
 
   describe('after the cache is cleared', () => {
@@ -247,7 +303,7 @@ describe('Controller', () => {
       await vi.advanceTimersByTimeAsync(6000);
       expect(scans()).toHaveLength(1);
       pushResult('1', record(88));
-      expect(text('chip')).toContain('AI 88%');
+      expect(status()).toEqual(AI);
     });
 
     it('still caps the attempts for a failing post', async () => {
@@ -265,14 +321,14 @@ describe('Controller', () => {
       answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(5) });
       controller.onPush({ type: 'push:accountReset', handle: 'alice' });
       await settle();
-      expect(text('chip')).toBe('真人 · AI 5%');
+      expect(status()).toEqual(['human', '真人 · AI 5%']);
     });
 
-    it('keeps the badge on screen but diagnoses afresh when the post comes back', async () => {
+    it('keeps the verdict on screen but diagnoses afresh when the post comes back', async () => {
       await start(timeline(tweet('1')));
       controller.onPush({ type: 'push:cacheCleared' });
       await vi.advanceTimersByTimeAsync(3000);
-      expect(text('chip')).toContain('AI 88%');
+      expect(status()).toEqual(AI);
       expect(scans()).toHaveLength(1);
       const main = document.querySelector('main')!;
       const saved = timeline(tweet('1'));
@@ -309,10 +365,10 @@ describe('Controller', () => {
   it('forgets a cancelled request and scans again once allowed', async () => {
     answer = (r) => ({ postId: r.post.postId, status: 'pending' });
     await start(timeline(tweet('1')));
-    expect(text('chip')).toBe('诊断中…');
+    expect(status()).toEqual(['scanning', '诊断中…']);
     controller.setView({ ...VIEW, autoScan: false });
     controller.onPush({ type: 'push:results', items: [{ postId: '1', status: 'cancelled' }] });
-    expect(host('chip')).toBeNull();
+    expect(status()[0]).toBe('idle');
     await vi.advanceTimersByTimeAsync(3000);
     expect(scans()).toHaveLength(1);
     controller.setView(VIEW);
@@ -325,16 +381,16 @@ describe('Controller', () => {
     document.body.lastElementChild!.innerHTML = `<div role="dialog">${tweetHtml(tweet('2'))}</div>`;
     await vi.advanceTimersByTimeAsync(1500);
     const dialog = document.querySelector('[role="dialog"]')!;
-    expect(text('chip', dialog)).toContain('AI 88%');
-    expect(host('shield', dialog)).not.toBeNull();
+    expect(status(dialog)).toEqual(AI);
   });
 
   it('opens details, re-diagnoses and edits lists', async () => {
     await start(timeline(tweet('1')));
-    click('chip', '.chip');
+    click('shield', 'button');
     const pop = () => host('popover')?.shadowRoot;
     expect(pop()!.querySelector('b')!.textContent).toBe('AI 88%');
     expect(pop()!.querySelector('.src')!.textContent).toBe('Gemini');
+    expect(shield()!.getAttribute('aria-haspopup')).toBe('dialog');
     expect([...pop()!.querySelectorAll('li')].map((e) => e.textContent)).toEqual(['中文 AI 腔']);
     expect([...pop()!.querySelectorAll('.actions button')].map((e) => e.textContent)).toEqual(['重新诊断', '屏蔽该账号', '加入白名单']);
 
@@ -350,16 +406,29 @@ describe('Controller', () => {
     expect(sent.at(-1)).toEqual({ type: 'content:account', action: 'block', handle: 'alice' });
     expect(pop()).toBeUndefined();
     controller.setView({ ...VIEW, blocklist: ['alice'] });
-    expect(text('chip')).toBe('AI 100%已在你的屏蔽列表中');
-    click('chip', '.chip');
+    expect(status()).toEqual(['blocked', '屏蔽列表']);
+    click('shield', 'button');
     expect([...pop()!.querySelectorAll('.actions button')].map((e) => e.textContent)).toEqual(['移出屏蔽', '加入白名单']);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     expect(pop()).toBeUndefined();
   });
 
+  it.each([
+    ['openrouter', 'OpenRouter'],
+    ['openai_compatible', '自定义 API'],
+    ['custom_gemini', '自定义 API'],
+    ['custom_api', '托管诊断'],
+    ['native_label', '原生标签'],
+  ])('names the source %s', async (source, label) => {
+    answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(88, { source, cached: true }) });
+    await start(timeline(tweet('1')));
+    click('shield', 'button');
+    expect(host('popover')!.shadowRoot!.querySelector('.src')!.textContent).toBe(`${label} · 缓存`);
+  });
+
   it('leaves whitelisted posts untouched but removable from the list', async () => {
     await start(timeline(tweet('1')), { whitelist: ['alice'] });
-    expect([scans().length, host('chip')]).toEqual([0, null]);
+    expect([scans().length, ...status()]).toEqual([0, 'trusted', '白名单']);
     click('shield', 'button');
     click('popover', '[data-action="unwhitelist"]');
     expect(sent.at(-1)).toMatchObject({ action: 'unwhitelist' });
@@ -371,9 +440,10 @@ describe('Controller', () => {
     await start(timeline(tweet('1')));
     const opened = vi.fn();
     document.body.addEventListener('click', opened);
-    click('chip', '.chip');
-    expect(text('chip')).toContain(evil);
-    for (const kind of ['chip', 'popover']) expect(host(kind)!.shadowRoot!.querySelector('img')).toBeNull();
+    click('shield', 'button');
+    expect(shield()!.title).toContain(evil);
+    expect(host('popover')!.shadowRoot!.querySelector('.why')!.textContent).toBe(evil);
+    for (const kind of ['shield', 'popover']) expect(host(kind)!.shadowRoot!.querySelector('img')).toBeNull();
     expect(opened).not.toHaveBeenCalled();
     document.body.removeEventListener('click', opened);
   });
@@ -392,6 +462,6 @@ describe('Controller', () => {
     document.querySelector('main')!.outerHTML = timeline(tweet('7', { handle: 'bob' }));
     await vi.advanceTimersByTimeAsync(1500);
     expect(scans().map((r) => r.post.postId)).toEqual(['1', '7']);
-    expect(text('chip')).toContain('AI 88%');
+    expect(status()).toEqual(AI);
   });
 });

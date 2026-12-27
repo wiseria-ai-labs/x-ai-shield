@@ -48,17 +48,30 @@ export function checkHeaders(raw: unknown): { headers: CustomHeader[]; issues: H
   return { headers, issues };
 }
 
-const isAuth = (h: CustomHeader) => h.name.toLowerCase() === 'authorization';
+/** Header that carries the API key in each protocol. */
+export type AuthHeader = 'authorization' | 'x-api-key' | 'x-goog-api-key';
+const AUTH_HEADERS = new Set<string>(['authorization', 'x-api-key', 'x-goog-api-key'] satisfies AuthHeader[]);
 
+/** Whether the custom headers can authenticate in place of an API key; proxies differ in which one they read. */
 export function hasAuthHeader(config: ProviderConfig): boolean {
-  return checkHeaders(config.headers).headers.some(isAuth);
+  return checkHeaders(config.headers).headers.some((h) => AUTH_HEADERS.has(h.name.toLowerCase()));
 }
 
-/** Custom headers plus authentication. The API key, when set, wins over a custom Authorization header. */
-export function requestHeaders({ apiKey, headers: raw }: ProviderConfig): Record<string, string> {
-  const { headers } = checkHeaders(raw);
-  return {
-    ...Object.fromEntries(headers.filter((h) => !apiKey || !isAuth(h)).map((h) => [h.name, h.value])),
-    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+/**
+ * Custom headers plus authentication. The API key, when set, wins over a custom
+ * header of the same name, and so do the protocol's `fixed` headers. Names are
+ * compared in lower case: fetch would join two spellings into one broken value.
+ */
+export function requestHeaders(
+  { apiKey, headers: raw }: ProviderConfig,
+  auth: AuthHeader = 'authorization',
+  fixed: Record<string, string> = {},
+): Record<string, string> {
+  const own: Record<string, string> = {
+    ...fixed,
+    ...(apiKey ? (auth === 'authorization' ? { Authorization: `Bearer ${apiKey}` } : { [auth]: apiKey }) : {}),
   };
+  const taken = new Set(Object.keys(own).map((name) => name.toLowerCase()));
+  const custom = checkHeaders(raw).headers.filter((h) => !taken.has(h.name.toLowerCase()));
+  return { ...Object.fromEntries(custom.map((h) => [h.name, h.value])), ...own };
 }

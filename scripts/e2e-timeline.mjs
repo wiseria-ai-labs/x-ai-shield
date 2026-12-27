@@ -77,26 +77,43 @@ try {
   const x = await context.newPage();
   watch(x);
   await x.goto('https://x.com/home');
-  const chip = (post) => x.locator(`article[data-xas-post-id="${post}"] [data-xas-host="chip"]`);
-  await x.waitForFunction(() => document.querySelectorAll('[data-xas-host="chip"]').length >= 4);
-  await chip('101').getByText('AI 88%').waitFor();
-  await chip('103').getByText('疑似 AI 58%').waitFor();
-  await chip('102').getByText('真人').waitFor();
-  await chip('104').getByText('包含模型回复提示词痕迹').waitFor();
-  assert.equal(await chip('105').count(), 0, 'short post is skipped');
+  const card = (post) => x.locator(`article[data-xas-post-id="${post}"]`);
+  const shield = (post, state = '') => card(post).locator(`[data-xas-host="shield"] .shield${state && `[data-state="${state}"]`}`);
+  /** Waits for a state, then checks the tooltip and the accessible name. */
+  const shows = async (post, state, label) => {
+    await shield(post, state).waitFor();
+    for (const name of ['title', 'aria-label']) assert.ok((await shield(post).getAttribute(name)).startsWith(label), `${post}: ${label}`);
+  };
+  await shows('101', 'ai', 'AI 88% · 对仗套路加增长模版引流');
+  await shows('103', 'uncertain', '疑似 AI 58% · 端水式论述但有少量细节');
+  await shows('102', 'human', '真人 · AI 9%');
+  await shows('104', 'ai', 'AI 96% · 包含模型回复提示词痕迹');
+  await shows('105', 'idle', '手动诊断');
+  // Nothing but the shield is added in badge mode, and it has no text.
+  const added = await x.evaluate(() =>
+    [...document.querySelectorAll('[data-xas-host]')].map((el) => [el.dataset.xasHost, el.shadowRoot.querySelector('button').textContent]),
+  );
+  assert.deepEqual(added, Array(6).fill(['shield', '']));
+  const colours = await x.evaluate(() =>
+    ['101', '102', '103', '105'].map((id) => getComputedStyle(document.querySelector(`article[data-xas-post-id="${id}"] [data-xas-host="shield"]`).shadowRoot.querySelector('.shield')).color),
+  );
+  assert.equal(new Set(colours).size, 4, `each state has its colour: ${colours}`);
   const sentIds = calls.slice(1).flatMap((c) => c.ids);
   assert.equal(new Set(sentIds).size, sentIds.length, 'no post sent twice');
   assert.ok(!sentIds.includes('copy_paste') && !sentIds.includes('friend'), 'local results cost no calls');
   assert.ok(calls.every((c) => c.auth === `Bearer ${KEY}`));
-  step(`badges rendered; ${sentIds.length} posts in ${calls.length - 1} batch(es)`);
+  step(`shields show each verdict, no inline badge; ${sentIds.length} posts in ${calls.length - 1} batch(es)`);
 
   for (const theme of ['light', 'dim', 'dark']) {
     await x.evaluate((t) => window.setTheme(t), theme);
     await x.waitForFunction((t) => document.documentElement.dataset.xasTheme === t, theme);
     await x.screenshot({ path: join(shots, `badge-${theme}.png`) });
   }
-  await chip('101').locator('.chip').click();
-  await x.locator('[data-xas-host="popover"]').getByText('重新诊断').waitFor();
+  await shield('101').click();
+  const popover = x.locator('[data-xas-host="popover"]');
+  await popover.getByText('重新诊断').waitFor();
+  await popover.getByText('自定义 API').waitFor();
+  await popover.getByText('对仗套路加增长模版引流').waitFor();
   assert.equal(x.url(), 'https://x.com/home', 'click did not open the post');
   await x.screenshot({ path: join(shots, 'popover-dark.png') });
   await x.evaluate(() => window.setTheme('light'));
@@ -106,8 +123,8 @@ try {
   step('themes and details popover');
 
   const n = calls.length;
-  await x.locator('article[data-xas-post-id="105"] [data-xas-host="shield"] button').click();
-  await chip('105').getByText('真人').waitFor();
+  await shield('105').click();
+  await shows('105', 'human', '真人 · AI 9%');
   assert.deepEqual(calls[n].ids, ['friend']);
   step('manual diagnosis of a skipped post');
 
@@ -115,17 +132,32 @@ try {
   await x.locator('[data-xas-host="bar"]').first().waitFor();
   await x.screenshot({ path: join(shots, 'fold.png') });
   await x.locator('article[data-xas-post-id="101"]').getByText('展开原文').click();
-  await chip('101').getByText('收起').waitFor();
+  await card('101').getByText('收起').waitFor();
+  await shows('101', 'ai', 'AI 88%');
+  await x.screenshot({ path: join(shots, 'expanded.png') });
+  await card('101').getByText('收起').click();
+  await card('101').getByText('展开原文').click();
   await send({ type: 'page:settings', patch: { mode: 'hide' } });
   await x.locator('article[data-xas-post-id="101"]').waitFor({ state: 'hidden' });
   await x.screenshot({ path: join(shots, 'hide.png') });
   await send({ type: 'page:settings', patch: { mode: 'badge' } });
-  await x.locator('article[data-xas-post-id="101"]').waitFor({ state: 'visible' });
-  step('fold, expand and hide apply live');
+  await card('101').waitFor({ state: 'visible' });
+  assert.equal(await card('101').getByText('收起').count(), 0, 'no collapse link in badge mode');
+  step('fold, expand, collapse and hide apply live');
+
+  await send({ type: 'page:account', action: 'block', handle: 'growth_guru' });
+  await send({ type: 'page:account', action: 'whitelist', handle: 'pm_notes' });
+  await shows('101', 'blocked', '屏蔽列表');
+  await shows('103', 'trusted', '白名单');
+  await x.screenshot({ path: join(shots, 'lists.png') });
+  await send({ type: 'page:account', action: 'unblock', handle: 'growth_guru' });
+  await send({ type: 'page:account', action: 'unwhitelist', handle: 'pm_notes' });
+  await shield('101', 'ai').waitFor();
+  step('listed accounts have shields of their own');
 
   const settled = calls.length;
   await x.reload();
-  await chip('101').getByText('AI 88%').waitFor();
+  await shield('101', 'ai').waitFor();
   await x.waitForTimeout(800);
   assert.equal(calls.length, settled, 'reload is served from cache');
   const d = await send({ type: 'page:dashboard' });
@@ -142,7 +174,7 @@ try {
   step('blocklisted post hidden from the start is counted');
 
   await x.evaluate(() => window.openDialog());
-  await chip('801').getByText('真人').waitFor();
+  await shield('801', 'human').waitFor();
   await x.evaluate(() => window.closeDialog());
   step('post in a dialog outside main is diagnosed');
 
@@ -170,10 +202,10 @@ try {
   const mismatches = await x.evaluate(() =>
     [...document.querySelectorAll('article')].filter((a) => {
       const href = a.querySelector('a[href*="/status/"]').getAttribute('href');
-      const chips = a.querySelectorAll('[data-xas-host="chip"]');
-      const label = chips[0]?.shadowRoot.querySelector('b').textContent ?? '';
+      const hosts = a.querySelectorAll('[data-xas-host]');
+      const state = hosts[0]?.shadowRoot.querySelector('.shield')?.dataset.state;
       const slop = a.querySelector('[data-testid="tweetText"]').textContent.includes("isn't just");
-      return a.dataset.xasPostId !== href.split('/').pop() || chips.length !== 1 || slop !== label.startsWith('AI 88');
+      return a.dataset.xasPostId !== href.split('/').pop() || hosts.length !== 1 || state !== (slop ? 'ai' : 'human');
     }).length,
   );
   assert.equal(mismatches, 0, 'every recycled node shows its own verdict');

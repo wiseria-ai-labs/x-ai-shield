@@ -4,9 +4,9 @@ import type { ContentMessage, Responses, TabPush } from '../shared/messages';
 import type { AccountAction, ContentView, ScanItem, ScanRequest } from '../shared/types';
 import { ARTICLE, extractPost, identify, noteSections, ownTextNode, readText, type PageContext } from './extract';
 import { Popover, showToast, type PopoverAction, type PopoverModel } from './popover';
-import { currentRecord, failureText, newState, present, recordChip, type PostState } from './state';
+import { currentRecord, failureText, newState, present, recordChip, type PostState, type ShieldModel } from './state';
 import { syncTheme } from './theme';
-import { chipRow, createHost, foldBar, shieldButton, type Host } from './ui';
+import { collapseRow, createHost, foldBar, shieldButton, type Host } from './ui';
 
 /** A post must stay near the viewport this long, so flinging past costs nothing. */
 const DWELL_MS = 150;
@@ -31,7 +31,7 @@ interface Binding {
   visible: boolean;
   /** Diagnosis was already known when the node appeared: count it as a cache hit once seen. */
   revisit: boolean;
-  chip?: Host;
+  collapse?: Host;
   bar?: Host;
   shield?: Host;
   hiddenEl?: Element;
@@ -82,7 +82,7 @@ export class Controller {
         this.scheduleScan();
         break;
       case 'push:cacheCleared':
-        // Cards on screen keep their badge; anything rendered from now on is diagnosed afresh.
+        // Cards on screen keep their verdict; anything rendered from now on is diagnosed afresh.
         for (const [postId, state] of this.states) {
           if (this.isBound(postId)) state.stale = !!state.record;
           else if (!state.pendingSince) this.states.delete(postId);
@@ -96,6 +96,8 @@ export class Controller {
     for (const state of this.states.values()) {
       state.retryAt = 0;
       state.attempts = 0;
+      // The key may have been added just now, and then a click should diagnose, not open Options again.
+      if (state.error === 'noApiKey') state.error = undefined;
     }
     if (view.enabled && !this.active) this.activate();
     else if (!view.enabled && this.active) this.deactivate();
@@ -221,7 +223,7 @@ export class Controller {
   private unbind(b: Binding): void {
     this.viewport.unobserve(b.cell);
     if (this.popover?.postId === b.postId) this.popover.close();
-    b.chip?.el.remove();
+    b.collapse?.el.remove();
     b.bar?.el.remove();
     b.shield?.el.remove();
     b.hiddenEl?.removeAttribute('data-xas-view');
@@ -355,16 +357,14 @@ export class Controller {
     this.renderPost(b.postId);
   }
 
-  private onShield(b: Binding): void {
+  /** A click on the shield, or on the verdict in the fold bar. */
+  private onStatus(b: Binding, host: Host): void {
+    const { state } = b;
     const view = this.view!;
-    if (view.whitelist.includes(b.state.handle) || currentRecord(b.state, view)) this.togglePopover(b, b.shield!);
+    if (view.whitelist.includes(state.handle) || currentRecord(state, view)) this.togglePopover(b, host);
+    else if (state.pendingSince && state.manual) return;
+    else if (state.error === 'noApiKey' && state.manual) void this.transport.send({ type: 'content:openOptions' });
     else this.diagnose(b, false);
-  }
-
-  private onChip(b: Binding, host: Host): void {
-    if (currentRecord(b.state, this.view!)) this.togglePopover(b, host);
-    else if (b.state.error === 'noApiKey') void this.transport.send({ type: 'content:openOptions' });
-    else if (b.state.error) this.diagnose(b, false);
   }
 
   private async changeAccount(action: AccountAction, handle: string, toast?: StringKey): Promise<void> {
@@ -400,7 +400,7 @@ export class Controller {
     }
 
     const { tone, label } = recordChip(record, view);
-    const sourceKey = LOCAL_SOURCES[record.source] ?? providerMeta(record.source)?.sourceLabel;
+    const sourceKey = LOCAL_SOURCES[record.source] ?? providerMeta(record.source)?.label;
     const source = [sourceKey ? t(lang, sourceKey) : record.source, record.cached && t(lang, 'popover.source.cache')];
     const blocked = record.source === 'blocklist';
     const pending = !!b.state.pendingSince;
@@ -459,7 +459,7 @@ export class Controller {
     if (p.fold) setAttr(article, 'data-xas-view', 'folded');
     else if (hiddenEl !== article) article.removeAttribute('data-xas-view');
 
-    this.renderShield(b, view);
+    this.renderShield(b, p.shield);
 
     if (p.fold) {
       const fold = p.fold;
@@ -471,7 +471,7 @@ export class Controller {
       };
       host.render(JSON.stringify([fold, labels]), () =>
         foldBar(fold, state.handle, labels, {
-          open: () => this.onChip(b, host),
+          open: () => this.onStatus(b, host),
           expand: () => this.setExpanded(b, true),
           block: () => void this.changeAccount('block', state.handle, 'popover.toast.blocked'),
         }),
@@ -487,16 +487,14 @@ export class Controller {
       b.bar = undefined;
     }
 
-    if (p.chip) {
-      const model = p.chip;
-      const host = (b.chip ??= createHost('chip'));
-      host.render(JSON.stringify(model), () =>
-        chipRow(model, { open: () => this.onChip(b, host), collapse: () => this.setExpanded(b, false) }),
-      );
-      placeChip(article, host.el);
+    if (p.collapse) {
+      const label = p.collapse;
+      const host = (b.collapse ??= createHost('collapse'));
+      host.render(label, () => collapseRow(label, () => this.setExpanded(b, false)));
+      placeBelowText(article, host.el);
     } else {
-      b.chip?.el.remove();
-      b.chip = undefined;
+      b.collapse?.el.remove();
+      b.collapse = undefined;
     }
 
     if (this.popover?.postId === b.postId) {
@@ -505,10 +503,9 @@ export class Controller {
     }
   }
 
-  private renderShield(b: Binding, view: ContentView): void {
-    const label = t(view.lang, 'badge.manualTrigger');
+  private renderShield(b: Binding, model: ShieldModel): void {
     const host = (b.shield ??= createHost('shield'));
-    host.render(label, () => shieldButton(label, () => this.onShield(b)));
+    host.render(JSON.stringify(model), () => shieldButton(model, () => this.onStatus(b, host)));
     if (b.article.contains(host.el)) return;
     const caret = b.article.querySelector('[data-testid="caret"]');
     if (caret) caret.before(host.el);
@@ -526,18 +523,18 @@ function setAttr(el: Element, name: string, value: string): void {
   if (el.getAttribute(name) !== value) el.setAttribute(name, value);
 }
 
-/** Directly below the text, so a late verdict never moves the line being read. */
-function placeChip(article: HTMLElement, chip: HTMLElement): void {
+/** Directly below the text or, without one, above the actions. */
+function placeBelowText(article: HTMLElement, el: HTMLElement): void {
   const text = ownTextNode(article);
   if (text) {
     const more = text.parentElement?.querySelector(':scope > [data-testid="tweet-text-show-more-link"]');
     const anchor = more ?? text;
-    if (anchor.nextSibling !== chip) anchor.after(chip);
+    if (anchor.nextSibling !== el) anchor.after(el);
     return;
   }
   const groups = article.querySelectorAll('[role="group"]');
   const actions = groups[groups.length - 1];
   if (actions) {
-    if (actions.previousSibling !== chip) actions.before(chip);
-  } else if (chip.parentElement !== article) article.append(chip);
+    if (actions.previousSibling !== el) actions.before(el);
+  } else if (el.parentElement !== article) article.append(el);
 }

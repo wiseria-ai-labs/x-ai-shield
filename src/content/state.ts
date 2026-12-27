@@ -1,6 +1,6 @@
 import { localRecord } from '../engine/stage1';
 import { errorText, reasonText, t } from '../shared/i18n';
-import type { ContentView, DiagnosisRecord, ErrorCode } from '../shared/types';
+import type { ContentView, DiagnosisRecord, DiagnosisVerdict, ErrorCode } from '../shared/types';
 import { effectiveVerdict } from '../shared/verdict';
 
 /** What this page knows about one post. Outlives the DOM node that shows it. */
@@ -33,7 +33,7 @@ export function newState(handle: string): PostState {
   return { handle, queued: false, manual: false, skipped: false, retryAt: 0, attempts: 0, stale: false, counted: false, expanded: false };
 }
 
-export type Tone = 'ai' | 'uncertain' | 'human' | 'pending' | 'error';
+export type Tone = DiagnosisVerdict | 'pending' | 'error';
 
 export interface ChipModel {
   tone: Tone;
@@ -41,13 +41,25 @@ export interface ChipModel {
   reason?: string;
   /** Tooltip, when there is more to say than `reason`. */
   title?: string;
-  collapse?: string;
+}
+
+/** What the shield next to the post menu says; it carries the status in every mode. */
+export type ShieldState = 'idle' | 'scanning' | Exclude<Tone, 'pending'> | 'blocked' | 'trusted';
+
+export interface ShieldModel {
+  state: ShieldState;
+  /** Tooltip and accessible name. */
+  label: string;
+  /** A click opens the details rather than starting a diagnosis. */
+  details: boolean;
 }
 
 export interface Presentation {
-  chip?: ChipModel;
+  shield: ShieldModel;
   /** Present when the post content is replaced by a one-line bar. */
   fold?: ChipModel;
+  /** Label of the link that folds an opened post again. */
+  collapse?: string;
   hidden: boolean;
 }
 
@@ -58,7 +70,7 @@ export function currentRecord(state: PostState, view: ContentView): DiagnosisRec
   return state.record;
 }
 
-export function recordChip(record: DiagnosisRecord, view: ContentView): ChipModel {
+export function recordChip(record: DiagnosisRecord, view: ContentView): ChipModel & { tone: DiagnosisVerdict } {
   const tone = effectiveVerdict(record.score, view.threshold);
   return {
     tone,
@@ -72,33 +84,47 @@ export function failureText(state: PostState, view: ContentView): string | undef
   return state.error && [errorText(view.lang, state.error), state.errorDetail].filter(Boolean).join(' · ');
 }
 
+/** A click's request or failure, which must be visible. */
+function activityChip(state: PostState, view: ContentView): ChipModel | undefined {
+  if (state.pendingSince) {
+    return state.manual ? { tone: 'pending', label: t(view.lang, 'badge.scanning') } : undefined;
+  }
+  if (!state.error || !state.manual || currentRecord(state, view)) return undefined;
+  if (state.error === 'noApiKey') return { tone: 'error', label: t(view.lang, 'badge.errorNoKey') };
+  return { tone: 'error', label: t(view.lang, 'badge.error'), title: failureText(state, view) };
+}
+
+const joined = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(' · ');
+
+/** Automatic failures stay silent: the popup reports them once instead of every post on the page. */
+function shield(state: PostState, view: ContentView, activity: ChipModel | undefined): ShieldModel {
+  const { lang } = view;
+  if (view.whitelist.includes(state.handle)) {
+    return { state: 'trusted', label: t(lang, 'lists.tab.whitelist'), details: true };
+  }
+  const record = currentRecord(state, view);
+  if (record?.source === 'blocklist') {
+    return { state: 'blocked', label: t(lang, 'lists.tab.blocklist'), details: true };
+  }
+  if (activity?.tone === 'pending' || (state.pendingSince && state.queued)) {
+    return { state: 'scanning', label: t(lang, 'badge.scanning'), details: !!record };
+  }
+  if (activity) return { state: 'error', label: joined(activity.label, activity.title), details: false };
+  if (!record) return { state: 'idle', label: t(lang, 'badge.manualTrigger'), details: false };
+  const { tone, label, reason } = recordChip(record, view);
+  return { state: tone, label: joined(label, reason), details: true };
+}
+
 /** Pure mapping from knowledge + settings to what is shown on the card. */
 export function present(state: PostState, view: ContentView, isFocal: boolean): Presentation {
-  if (view.whitelist.includes(state.handle)) return { hidden: false };
+  const activity = activityChip(state, view);
+  const shown: Presentation = { shield: shield(state, view, activity), hidden: false };
   const record = currentRecord(state, view);
-  const activity: ChipModel | undefined = state.pendingSince
-    ? state.manual || (state.queued && view.mode === 'badge')
-      ? { tone: 'pending', label: t(view.lang, 'badge.scanning') }
-      : undefined
-    : state.error && state.manual && !record
-      ? state.error === 'noApiKey'
-        ? { tone: 'error', label: t(view.lang, 'badge.errorNoKey') }
-        : {
-            tone: 'error',
-            label: t(view.lang, 'badge.error'),
-            reason: errorText(view.lang, state.error),
-            title: failureText(state, view),
-          }
-      : undefined;
-
-  if (!record) return { chip: activity, hidden: false };
+  // The post the user navigated to is never folded or hidden, only labelled.
+  if (!record || view.mode === 'badge' || isFocal) return shown;
   const chip = recordChip(record, view);
-  if (chip.tone === 'ai' && view.mode !== 'badge' && !isFocal) {
-    // The post the user navigated to is never folded or hidden, only labelled.
-    if (view.mode === 'hide') return { hidden: true };
-    if (!state.expanded) return { fold: activity ?? chip, hidden: false };
-    return { chip: { ...(activity ?? chip), collapse: t(view.lang, 'fold.collapse') }, hidden: false };
-  }
-  if (activity) return { chip: activity, hidden: false };
-  return { chip: chip.tone === 'human' && view.mode !== 'badge' ? undefined : chip, hidden: false };
+  if (chip.tone !== 'ai') return shown;
+  if (view.mode === 'hide') return { ...shown, hidden: true };
+  if (state.expanded) return { ...shown, collapse: t(view.lang, 'fold.collapse') };
+  return { ...shown, fold: activity ?? chip };
 }

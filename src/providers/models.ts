@@ -3,7 +3,7 @@ import { errorDetail } from './detail';
 import { ProviderError } from './errors';
 import { assertOk, parseBody, type HttpResponse } from './http';
 
-const MAX_MODELS = 500;
+const MAX_MODELS = 1000;
 const MAX_ID = 200;
 
 interface ModelEntry {
@@ -26,5 +26,9 @@ export function parseModels(res: HttpResponse): string[] {
     return entry?.id ?? entry?.name;
   });
   const clean = ids.filter((id): id is string => typeof id === 'string').map(singleLine);
-  return [...new Set(clean.filter((id) => id && id.length <= MAX_ID))].sort().slice(0, MAX_MODELS);
+  return mergeModels(clean.filter((id) => id && id.length <= MAX_ID));
+}
+
+export function mergeModels(...lists: string[][]): string[] {
+  return [...new Set(lists.flat())].sort().slice(0, MAX_MODELS);
 }

@@ -7,10 +7,8 @@ article[data-xas-view="folded"] > :not([data-xas-host="bar"]) {
   display: none !important;
 }
 
-[data-xas-host="chip"] {
+[data-xas-host="collapse"] {
   display: block;
-  min-width: 0;
-  max-width: 100%;
   margin-top: 6px;
 }
 

@@ -1,6 +1,7 @@
 import type { DiagnoseOptions, DiagnosisResult, PostInput } from '../shared/types';
 import { BaseProvider, TunableRequest } from './base';
 import { ProviderError } from './errors';
+import { requestHeaders } from './headers';
 import { getJson, parseBody, trimSlash } from './http';
 import { parseModels } from './models';
 import { parseReply } from './parse';
@@ -19,12 +20,15 @@ function thinkingConfig(model: string): object | undefined {
 }
 
 export class GeminiProvider extends BaseProvider {
-  readonly id = 'gemini';
   private readonly request = new TunableRequest([{ name: 'thinking', rejectedBy: /thinking/i }]);
+
+  private headers(): Record<string, string> {
+    return requestHeaders(this.config, 'x-goog-api-key');
+  }
 
   async listModels(): Promise<string[]> {
     const url = `${trimSlash(this.config.baseUrl)}/models?pageSize=1000`;
-    const ids = parseModels(await getJson(url, { 'x-goog-api-key': this.config.apiKey }));
+    const ids = parseModels(await getJson(url, this.headers()));
     return ids.map((id) => id.replace(/^models\//, ''));
   }
 
@@ -34,7 +38,7 @@ export class GeminiProvider extends BaseProvider {
     const thinking = thinkingConfig(model);
     const res = await this.request.post(
       url,
-      { 'x-goog-api-key': this.config.apiKey },
+      this.headers(),
       (use) => ({
         systemInstruction: { parts: [{ text: systemPrompt(opts.language) }] },
         contents: [{ role: 'user', parts: [{ text: userPrompt(posts) }] }],

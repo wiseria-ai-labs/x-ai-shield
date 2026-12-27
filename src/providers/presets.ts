@@ -1,14 +1,10 @@
 import type { ProviderConfig } from '../shared/types';
+import { providerMeta } from './meta';
 
-const SESSION_HEADER = 'x-opencode-session';
-
-/** Fills in the OpenCode Go subscription endpoint. Keeps the API key and unrelated headers. */
-export function applyOpenCodeGo(config: ProviderConfig): ProviderConfig {
-  const others = (config.headers ?? []).filter((h) => h.name.trim().toLowerCase() !== SESSION_HEADER);
-  return {
-    ...config,
-    baseUrl: 'https://opencode.ai/inference/go/openai/v1/chat/completions',
-    model: 'deepseek-v4.1-flash-fast',
-    headers: [...others, { name: SESSION_HEADER, value: `ses_${crypto.randomUUID()}` }],
-  };
+/** Adds the session header a service asks for, unless there is one already. Everything else stays as it is. */
+export function withSession(id: string, config: ProviderConfig): ProviderConfig {
+  const name = providerMeta(id)?.sessionHeader;
+  const headers = config.headers ?? [];
+  if (!name || headers.some((h) => h.name.trim().toLowerCase() === name)) return config;
+  return { ...config, headers: [...headers, { name, value: `ses_${crypto.randomUUID()}` }] };
 }

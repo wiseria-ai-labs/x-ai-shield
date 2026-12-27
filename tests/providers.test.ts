@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configProblem, originPattern } from '../src/providers/config';
-import { PROVIDER_META } from '../src/providers/meta';
+import { anthropicUrl } from '../src/providers/anthropic';
+import { PROVIDER_META, providerMeta } from '../src/providers/meta';
 import { chatCompletionsUrl, modelsUrl } from '../src/providers/openai';
 import type { ProviderError } from '../src/providers/errors';
 import { cleanReason, parseReply, parseResults } from '../src/providers/parse';
@@ -39,6 +40,7 @@ const custom = (model = '') =>
   createProvider('custom_api', { baseUrl: 'https://api.example.com/v1/diagnose', apiKey: KEY, model });
 
 const geminiReply = (text: string) => ({ candidates: [{ content: { parts: [{ text }] } }] });
+const claudeReply = (text: string) => ({ content: [{ type: 'text', text }], stop_reason: 'end_turn' });
 const chatReply = (content: string) => ({ choices: [{ message: { content } }] });
 
 describe('Gemini', () => {
@@ -217,7 +219,166 @@ describe('OpenAI-compatible', () => {
   });
 });
 
+describe('Anthropic', () => {
+  const claude = (over: Partial<ProviderConfig> = {}, id = 'anthropic') =>
+    createProvider(id, { baseUrl: 'https://api.anthropic.com', apiKey: KEY, model: 'claude-haiku-4-5', ...over });
+
+  it('builds a Messages request', async () => {
+    const f = mockFetch({ body: claudeReply('```json\n' + JSON.stringify(local) + '\n```') });
+    expect(await claude().diagnoseBatch(posts, { language: 'en' })).toEqual(good.results);
+    const { url, headers, body, init } = f.call();
+    expect(url).toBe('https://api.anthropic.com/v1/messages');
+    expect(headers).toEqual({
+      'x-api-key': KEY,
+      'anthropic-version': '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'Content-Type': 'application/json',
+    });
+    expect(init.body).not.toContain(KEY);
+    expect(body).toMatchObject({ model: 'claude-haiku-4-5', max_tokens: expect.any(Number), temperature: 0.1 });
+    expect(body).not.toHaveProperty('output_config');
+    expect(body.system).toContain('concise English');
+    expect(body.messages).toHaveLength(1);
+    expect(JSON.parse(body.messages[0].content).posts).toHaveLength(2);
+  });
+
+  it.each([
+    ['claude-haiku-4-5-20251001', true],
+    ['claude-sonnet-4-20250514', true],
+    ['claude-3-5-haiku-latest', true],
+    ['anthropic/claude-sonnet-4.6', true],
+    ['deepseek-chat', true],
+    ['claude-opus-4-7', false],
+    ['claude-haiku-5-5', false],
+    ['claude-fable-5-2', false],
+  ])('%s takes a temperature: %s', async (model, temperature) => {
+    const f = mockFetch({ body: claudeReply(JSON.stringify(local)) });
+    await claude({ model }).diagnoseBatch(posts);
+    expect(['temperature' in f.call().body, 'output_config' in f.call().body]).toEqual([temperature, !temperature]);
+  });
+
+  it('drops an optional parameter that is rejected', async () => {
+    const f = mockFetch(
+      { status: 400, body: { type: 'error', error: { type: 'invalid_request_error', message: 'temperature is not supported' } } },
+      { body: claudeReply(JSON.stringify(local)) },
+    );
+    expect(await claude().diagnoseBatch(posts)).toHaveLength(2);
+    expect(f.call(1).body).not.toHaveProperty('temperature');
+  });
+
+  it('reads text blocks only', async () => {
+    const [a, b] = [JSON.stringify(local).slice(0, 20), JSON.stringify(local).slice(20)];
+    mockFetch({ body: { content: [{ type: 'thinking', thinking: '{"results":[]}' }, null, { type: 'text', text: a }, { type: 'text', text: b }] } });
+    expect(await claude().diagnoseBatch(posts)).toEqual(good.results);
+  });
+
+  it.each<[string, object, string | undefined]>([
+    ['a refusal after some text', { ...claudeReply(JSON.stringify(local)), stop_reason: 'refusal', stop_details: { explanation: 'Not allowed' } }, 'Not allowed'],
+    ['an answer that was cut short', { content: [{ type: 'thinking', thinking: '…' }], stop_reason: 'max_tokens' }, 'stop_reason: max_tokens'],
+    ['an odd body', { content: 'x' }, undefined],
+  ])('explains %s', async (_, body, detail) => {
+    mockFetch({ body });
+    const error = await claude().diagnoseBatch(posts).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'invalidResponse' });
+    expect((error as ProviderError).detail).toBe(detail);
+  });
+
+  it.each([
+    [401, 'authentication_error', 'authFailed'],
+    [403, 'permission_error', 'authFailed'],
+    [404, 'not_found_error', 'http'],
+    [429, 'rate_limit_error', 'rateLimited'],
+    [529, 'overloaded_error', 'server'],
+  ])('maps HTTP %i %s to %s, without the key', async (status, type, code) => {
+    mockFetch({ status, body: { type: 'error', error: { type, message: `Bad ${KEY}, anthropic-version 2023-06-01` } } });
+    await expect(claude().diagnoseBatch(posts)).rejects.toMatchObject({
+      code, status, detail: `${type}: Bad [redacted], anthropic-version 2023-06-01`,
+    });
+  });
+
+  it.each([
+    ['https://api.anthropic.com', 'https://api.anthropic.com/v1/messages'],
+    ['https://api.anthropic.com/v1/', 'https://api.anthropic.com/v1/messages'],
+    ['https://api.anthropic.com/v1/messages', 'https://api.anthropic.com/v1/messages'],
+    ['https://p.test/anthropic', 'https://p.test/anthropic/v1/messages'],
+    ['https://p.test/messages?team=1', 'https://p.test/messages?team=1'],
+  ])('resolves %s', (base, full) => {
+    expect(anthropicUrl(base, 'messages')).toBe(full);
+    expect(anthropicUrl(base, 'models')).toBe(full.replace('/messages', '/models'));
+  });
+
+  it('collects every page of models', async () => {
+    const f = mockFetch(
+      { body: { data: [{ id: 'claude-b', display_name: 'B' }], has_more: true, last_id: 'claude-b' } },
+      { body: { data: [{ id: 'claude-a', display_name: 'A' }], has_more: false, last_id: 'claude-a' } },
+    );
+    expect(await claude().listModels!()).toEqual(['claude-a', 'claude-b']);
+    expect(f.fn.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.anthropic.com/v1/models?limit=1000',
+      'https://api.anthropic.com/v1/models?limit=1000&after_id=claude-b',
+    ]);
+    expect(f.fn.mock.calls[0]![1].headers).toMatchObject({ 'x-api-key': KEY, 'anthropic-version': '2023-06-01' });
+  });
+
+  it('stops when a proxy repeats the same page', async () => {
+    const page = { body: { data: [{ id: 'a' }], has_more: true, last_id: 'a' } };
+    const f = mockFetch(page, page, page);
+    expect(await claude().listModels!()).toEqual(['a']);
+    expect(f.fn).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('presets', () => {
+  const bearer = { Authorization: `Bearer ${KEY}` };
+  it.each<[string, string, string, string, Record<string, string>]>([
+    ['opencode_go', 'https://opencode.ai/inference/go/openai/v1/chat/completions', 'https://opencode.ai/inference/go/openai/v1/models', 'deepseek-v4.1-flash-fast', bearer],
+    ['openai', 'https://api.openai.com/v1/chat/completions', 'https://api.openai.com/v1/models', 'gpt-4.1-mini', bearer],
+    ['deepseek', 'https://api.deepseek.com/v1/chat/completions', 'https://api.deepseek.com/v1/models', 'deepseek-chat', bearer],
+    ['xai', 'https://api.x.ai/v1/chat/completions', 'https://api.x.ai/v1/models', 'grok-3-mini', bearer],
+    ['openrouter', 'https://openrouter.ai/api/v1/chat/completions', 'https://openrouter.ai/api/v1/models', 'deepseek/deepseek-v4.1-flash', bearer],
+    ['anthropic', 'https://api.anthropic.com/v1/messages', 'https://api.anthropic.com/v1/models?limit=1000', 'claude-haiku-4-5', { 'x-api-key': KEY }],
+    ['gemini', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', 'gemini-2.5-flash', { 'x-goog-api-key': KEY }],
+  ])('%s asks the right endpoints with the right key', async (id, chat, models, model, auth) => {
+    const meta = providerMeta(id)!;
+    expect([meta.group, meta.defaultModel]).toEqual(['preset', model]);
+    const provider = createProvider(id, { baseUrl: meta.defaultBaseUrl, apiKey: KEY, model });
+    const text = JSON.stringify(local);
+    const f = mockFetch({ body: { ...chatReply(text), ...claudeReply(text), ...geminiReply(text) } }, { body: { data: [] } });
+    expect(await provider.diagnoseBatch(posts)).toEqual(good.results);
+    await provider.listModels!();
+    expect(f.fn.mock.calls.map(([url]) => url)).toEqual([chat, models]);
+    const names = ['authorization', 'x-api-key', 'x-goog-api-key'];
+    for (const [, init] of f.fn.mock.calls) {
+      const sent = Object.entries(init.headers as Record<string, string>).filter(([n]) => names.includes(n.toLowerCase()));
+      expect(Object.fromEntries(sent)).toEqual(auth);
+    }
+    if (meta.protocol !== 'gemini') expect(f.call().body.model).toBe(model);
+  });
+
+  it('are the seven agreed ones, each on a host Chrome lets us ask for', () => {
+    const presets = PROVIDER_META.filter((m) => m.group === 'preset');
+    expect(presets.map((m) => m.id)).toEqual(['opencode_go', 'openai', 'gemini', 'anthropic', 'deepseek', 'xai', 'openrouter']);
+    for (const m of presets) expect(originPattern(m.defaultBaseUrl)).toMatch(/^https:\/\/[a-z.]+\/\*$/);
+  });
+});
+
 describe('Custom API', () => {
+  it.each<[string, string, Record<string, string>]>([
+    ['openai_compatible', 'https://c.test/v1/chat/completions', { Authorization: `Bearer ${KEY}` }],
+    ['custom_anthropic', 'https://c.test/v1/messages', { 'x-api-key': KEY, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' }],
+    ['custom_gemini', 'https://c.test/v1/models/m:generateContent', { 'x-goog-api-key': KEY }],
+    ['custom_api', 'https://c.test/v1', { Authorization: `Bearer ${KEY}` }],
+  ])('%s speaks its protocol and sends custom headers', async (id, url, auth) => {
+    const text = JSON.stringify(local);
+    const f = mockFetch({ body: { ...chatReply(text), ...claudeReply(text), ...geminiReply(text), ...good } });
+    const headers = [{ name: 'X-Team', value: 'a' }];
+    const provider = createProvider(id, { baseUrl: 'https://c.test/v1', apiKey: KEY, model: 'm', headers });
+    expect(await provider.diagnoseBatch(posts)).toEqual(good.results);
+    expect(f.call().url).toBe(url);
+    expect(f.call().headers).toEqual({ 'X-Team': 'a', ...auth, 'Content-Type': 'application/json' });
+    expect(typeof provider.listModels).toBe(id === 'custom_api' ? 'undefined' : 'function');
+  });
+
   it('speaks the hosted contract', async () => {
     const f = mockFetch({ body: good }, { body: good });
     expect(await custom().diagnoseBatch(posts, { language: 'en' })).toEqual(good.results);
@@ -314,7 +475,7 @@ describe('listModels', () => {
 
   it('caps the list', async () => {
     mockFetch({ body: { data: Array.from({ length: 2000 }, (_, i) => ({ id: `m${i}` })) } });
-    expect(await openai().listModels!()).toHaveLength(500);
+    expect(await openai().listModels!()).toHaveLength(1000);
   });
 
   it('asks Gemini with its own header and keeps models that generate text', async () => {
@@ -414,6 +575,11 @@ describe('configuration', () => {
     expect(problem('openai_compatible', 'https://o.test')).toBe('noApiKey');
     expect(problem('openai_compatible', 'http://localhost:11434/v1')).toBeNull();
     expect(problem('openai_compatible', 'https://o.test', 'k', '')).toBe('modelRequired');
+    for (const id of ['openai', 'anthropic', 'opencode_go', 'custom_anthropic', 'custom_gemini']) {
+      expect(problem(id, 'https://a.test')).toBe('noApiKey');
+      expect(problem(id, 'https://a.test', 'k')).toBeNull();
+    }
+    expect(problem('custom_anthropic', 'http://localhost:8080')).toBeNull();
     expect(problem('custom_api', '')).toBe('customUrlRequired');
     expect(problem('custom_api', 'https://c.test', '', '')).toBeNull();
   });

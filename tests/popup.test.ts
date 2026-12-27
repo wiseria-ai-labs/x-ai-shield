@@ -52,3 +52,15 @@ it('does not attach the detail of another failure', async () => {
   await show({ problem: 'permission', lastError: { code: 'http', detail: 'HTTP 402' } });
   expect(bar().querySelector('.what')!.textContent).toBe('未授权访问该域名');
 });
+
+it.each([
+  ['openrouter', 'x/y', 'OpenRouter · x/y'],
+  ['custom_anthropic', 'm', '自定义 API · m'],
+  ['custom_api', '', '托管诊断'],
+])('names provider %s with model %j', async (id, model, label) => {
+  const settings = defaultSettings();
+  settings.activeProvider = id;
+  settings.providers[id]!.model = model;
+  await show({ settings });
+  expect(document.querySelector('footer span')!.textContent).toBe(label);
+});

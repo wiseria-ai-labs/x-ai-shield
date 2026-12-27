@@ -1,4 +1,4 @@
-# X AI Shield v0.1.2 UI 文案表（UI Copy）
+# X AI Shield v0.2.0 UI 文案表（UI Copy）
 
 > **文案原则**：极简、克制、无解释性段落；中文（`zh`）为主语言，英文（`en`）为备用语言；占位符使用 `{var}` 语法。
 
@@ -49,26 +49,34 @@
 |---|---|---|
 | `options.title` | X AI Shield 设置 | X AI Shield Settings |
 | `options.section.provider` | 模型与接口 | Provider |
-| `provider.type` | 接口类型 | Provider |
-| `provider.gemini` | Gemini | Gemini |
-| `provider.openaiCompatible` | OpenAI 兼容 | OpenAI-compatible |
+| `provider.select` | 服务商 | Provider |
+| `provider.group.presets` | 预设厂商 | Presets |
+| `provider.preset.openCodeGo` | OpenCode Go | OpenCode Go |
+| `provider.preset.openai` | OpenAI | OpenAI |
+| `provider.preset.gemini` | Gemini | Gemini |
+| `provider.preset.anthropic` | Anthropic | Anthropic |
+| `provider.preset.deepseek` | DeepSeek | DeepSeek |
+| `provider.preset.xai` | xAI | xAI |
+| `provider.preset.openRouter` | OpenRouter | OpenRouter |
 | `provider.customApi` | 自定义 API | Custom API |
+| `provider.protocol` | 接口协议 | Protocol |
+| `provider.protocol.openai` | OpenAI | OpenAI |
+| `provider.protocol.anthropic` | Anthropic | Anthropic |
+| `provider.protocol.gemini` | Gemini | Gemini |
+| `provider.protocol.hosted` | 托管诊断 | Hosted diagnosis |
 | `provider.baseUrl` | Base URL | Base URL |
-| `provider.baseUrlPlaceholder.custom` | https://your-api.example.com/v1/diagnose | https://your-api.example.com/v1/diagnose |
 | `provider.apiKey` | API Key | API Key |
 | `provider.apiKeyPlaceholder` | 输入密钥（仅本地保存） | Enter key (stored locally) |
 | `provider.apiKeyShow` | 显示 | Show |
 | `provider.apiKeyHide` | 隐藏 | Hide |
-| `provider.model` | 模型名称 | Model |
-| `provider.modelPlaceholder.openai` | 例如 deepseek-v4.1-flash-fast | e.g. deepseek-v4.1-flash-fast |
-| `provider.modelPlaceholder.custom` | 可选 | Optional |
+| `provider.model` | 模型 | Model |
+| `provider.modelPlaceholder` | 选择或输入模型 | Select or enter model |
+| `provider.modelPlaceholder.optional` | 可选 | Optional |
 | `provider.models` | 模型列表 | Model list |
-| `provider.fetchModels` | 探测模型 | Fetch models |
-| `provider.fetchingModels` | 探测中… | Fetching… |
+| `provider.refreshModels` | 刷新模型 | Refresh models |
+| `provider.loadingModels` | 加载中… | Loading… |
 | `provider.modelCount` | {count} 个模型 | {count} models |
-| `provider.fetchModelsFail` | 探测失败：{error} | Failed: {error} |
-| `provider.preset` | 预设 | Preset |
-| `provider.preset.openCodeGo` | OpenCode Go | OpenCode Go |
+| `provider.loadModelsFail` | 模型加载失败：{error} | Model list failed: {error} |
 | `provider.headers` | 自定义请求头 | Custom headers |
 | `provider.headers.name` | 名称 | Name |
 | `provider.headers.value` | 值 | Value |
@@ -118,7 +126,7 @@
 
 ---
 
-## 6. 页内胶囊、折叠条与手动触发
+## 6. 盾牌、折叠条与手动触发
 
 | key | zh | en |
 |---|---|---|
@@ -133,15 +141,14 @@
 | `fold.collapse` | 收起 | Collapse |
 | `fold.blockAccount` | 屏蔽账号 | Block account |
 
+`badge.*` 是盾牌的悬停提示与无障碍名称，后接理由，以 ` · ` 分隔，例如：`AI 88% · 模板化对仗`。名单中的账号显示 `lists.tab.whitelist` / `lists.tab.blocklist`。
+
 ---
 
 ## 7. 页内详情 Popover 与来源标识
 
 | key | zh | en |
 |---|---|---|
-| `popover.source.gemini` | Gemini | Gemini |
-| `popover.source.openaiCompatible` | OpenAI 兼容 | OpenAI-compat |
-| `popover.source.customApi` | 自定义 API | Custom API |
 | `popover.source.nativeLabel` | 原生标签 | Native label |
 | `popover.source.heuristic` | 本地规则 | Local rule |
 | `popover.source.repeatOffender` | 惯犯升级 | Repeat offender |
@@ -154,6 +161,8 @@
 | `popover.action.unwhitelistAccount` | 移出白名单 | Unwhitelist |
 | `popover.toast.blocked` | 已加入屏蔽列表 | Added to blocklist |
 | `popover.toast.whitelisted` | 已加入白名单 | Added to whitelist |
+
+模型诊断的来源直接使用 `provider.preset.*`、`provider.customApi` 或 `provider.protocol.hosted`；Popup 底栏同此，后接 ` · {model}`。
 
 ---
 

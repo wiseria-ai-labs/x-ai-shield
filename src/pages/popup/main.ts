@@ -1,4 +1,4 @@
-import { PROVIDER_META } from '../../providers/meta';
+import { providerMeta } from '../../providers/meta';
 import { h } from '../../shared/dom';
 import { errorText, t, type StringKey } from '../../shared/i18n';
 import { send } from '../../shared/messages';
@@ -99,8 +99,9 @@ function build(s: Settings, l: Lang): (d: Dashboard) => void {
     scanned.value.textContent = String(d.stats.scanned);
     flagged.value.textContent = String(d.stats.flagged);
     cacheHits.value.textContent = String(d.stats.cacheHits);
-    const meta = PROVIDER_META.find((m) => m.id === now.activeProvider)!;
-    provider.textContent = now.providers[now.activeProvider]?.model || t(l, meta.label);
+    const { activeProvider: id, providers } = now;
+    provider.textContent = [t(l, providerMeta(id)!.label), providers[id]?.model].filter(Boolean).join(' · ');
+    provider.title = provider.textContent;
   };
 }
 

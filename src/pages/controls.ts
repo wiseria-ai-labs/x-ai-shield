@@ -14,13 +14,16 @@ export function toggle(label: string, value: boolean, onChange: (v: boolean) => 
   return { el: input, set: (v) => void (input.checked = v) };
 }
 
+let segments = 0;
+
 export function segmented<T extends string>(
   label: string,
   choices: readonly { value: T; label: string }[],
   value: T,
   onChange: (v: T) => void,
 ): Control<T> {
-  const name = `seg-${label}`;
+  // Not the label: two controls may share one, and would then uncheck each other.
+  const name = `seg-${segments++}`;
   const inputs = choices.map((c) => {
     const input = h('input', { type: 'radio', name, value: c.value });
     input.checked = c.value === value;

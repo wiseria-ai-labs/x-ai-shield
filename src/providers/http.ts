@@ -27,7 +27,9 @@ export function getJson(url: string, headers: Record<string, string>): Promise<H
 }
 
 function secretsOf(url: string, headers: Record<string, string>): string[] {
-  const values = Object.values(headers).flatMap((v) => [v, v.replace(/^\w+\s+/, '')]); // with and without "Bearer"
+  const values = Object.entries(headers)
+    .filter(([name]) => !/^anthropic-/i.test(name)) // versions and switches, worth reading in an error
+    .flatMap(([, v]) => [v, v.replace(/^\w+\s+/, '')]); // with and without "Bearer"
   const params = URL.canParse(url) ? [...new URL(url).searchParams] : [];
   return [...values, ...params.filter(([name]) => /key|token|secret|sig|auth/i.test(name)).map(([, v]) => v)];
 }
@@ -98,6 +100,12 @@ export function parseBody(res: HttpResponse): unknown {
   } catch {
     throw new ProviderError('invalidResponse', res.status);
   }
+}
+
+/** A base URL without trailing slashes, and its query (e.g. an api-version), which applies to every endpoint. */
+export function splitQuery(baseUrl: string): { base: string; query: string } {
+  const [, path = '', query = ''] = /^([^?#]*)(\?[^#]*)?/.exec(baseUrl.trim())!;
+  return { base: trimSlash(path), query };
 }
 
 export function trimSlash(url: string): string {

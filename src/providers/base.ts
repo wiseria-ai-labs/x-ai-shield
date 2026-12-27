@@ -18,8 +18,10 @@ const PROBE: PostInput = {
 };
 
 export abstract class BaseProvider implements DiagnosisProvider {
-  abstract readonly id: string;
-  constructor(protected readonly config: ProviderConfig) {}
+  constructor(
+    readonly id: string,
+    protected readonly config: ProviderConfig,
+  ) {}
 
   abstract diagnoseBatch(posts: PostInput[], opts?: DiagnoseOptions): Promise<DiagnosisResult[]>;
 
