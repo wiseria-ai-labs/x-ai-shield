@@ -1,10 +1,10 @@
 import type { DiagnoseOptions, DiagnosisResult, PostInput } from '../shared/types';
 import { BaseProvider, TunableRequest } from './base';
-import { sanitizeDetail } from './detail';
+import { errorDetail, sanitizeDetail } from './detail';
 import { ProviderError } from './errors';
 import { requestHeaders } from './headers';
 import { getJson, parseBody, splitQuery } from './http';
-import { mergeModels, parseModels } from './models';
+import { mergeModels, parseModelsPage } from './models';
 import { parseReply } from './parse';
 import { systemPrompt, userPrompt } from './prompt';
 
@@ -18,6 +18,7 @@ const MAX_TOKENS = 8192;
 const MAX_PAGES = 5;
 
 interface MessagesResponse {
+  error?: unknown;
   content?: ({ type?: string; text?: string } | null)[];
   stop_reason?: string;
   stop_details?: { explanation?: unknown } | null;
@@ -57,9 +58,9 @@ export class AnthropicProvider extends BaseProvider {
       const url = new URL(anthropicUrl(this.config.baseUrl, 'models'));
       url.searchParams.set('limit', '1000');
       if (after) url.searchParams.set('after_id', after);
-      const res = await getJson(url.href, this.headers());
-      const merged = mergeModels(ids, parseModels(res));
-      const { has_more, last_id } = parseBody(res) as ModelsPage;
+      const { ids: found, body } = parseModelsPage(await getJson(url.href, this.headers()));
+      const merged = mergeModels(ids, found);
+      const { has_more, last_id } = body as ModelsPage;
       // A proxy that ignores the cursor would answer with the same page forever.
       const progress = merged.length > ids.length;
       ids = merged;
@@ -90,13 +91,17 @@ export class AnthropicProvider extends BaseProvider {
       .map((block) => (block?.type === 'text' && typeof block.text === 'string' ? block.text : ''))
       .join('');
     // A refusal can come after some text, which is then not an answer.
-    if (text && body?.stop_reason !== 'refusal') return parseReply(text, posts, opts.language);
+    if (text && body?.stop_reason !== 'refusal') {
+      try {
+        return parseReply(text, posts, opts.language);
+      } catch {
+        // Explained below: an answer cut short by max_tokens is the usual cause.
+      }
+    }
     const why = body?.stop_details?.explanation || (body?.stop_reason && `stop_reason: ${body.stop_reason}`);
-    throw new ProviderError(
-      'invalidResponse',
-      undefined,
-      undefined,
-      sanitizeDetail(typeof why === 'string' ? why : '', res.secrets),
-    );
+    const detail = body?.error
+      ? errorDetail(res.body, res.secrets) // Routers report upstream failures with HTTP 200.
+      : sanitizeDetail(typeof why === 'string' ? why : '', res.secrets);
+    throw new ProviderError('invalidResponse', undefined, undefined, detail);
   }
 }

@@ -26,7 +26,7 @@
 
 选中后已填好地址和模型，只需填写 API Key；两者都可修改。每个厂商的配置单独保存，点「保存」后启用当前选中的一个。OpenRouter 默认选用与 OpenCode Go 同系列的低价模型。
 
-OpenCode Go 首次选中时生成 `x-opencode-session` 请求头，可在「自定义请求头」中查看和修改；已有时不会重新生成。
+OpenCode Go 从未保存过时自动带有新生成的 `x-opencode-session` 请求头，可在「自定义请求头」中查看、修改或移除；移除后不会再次生成。
 
 ### 自定义 API
 
@@ -34,17 +34,17 @@ OpenCode Go 首次选中时生成 `x-opencode-session` 请求头，可在「自�
 |---|---|---|---|
 | OpenAI | 域名、`…/v1` 或完整的 `…/chat/completions` | `POST …/chat/completions` | `Authorization: Bearer` |
 | Anthropic | 域名、`…/v1` 或完整的 `…/v1/messages` | `POST …/v1/messages` | `x-api-key` |
-| Gemini | 含版本的地址，如 `…/v1beta` | `POST …/models/{model}:generateContent` | `x-goog-api-key` |
+| Gemini | 域名或含版本的地址，如 `…/v1beta` | `POST …/models/{model}:generateContent` | `x-goog-api-key` |
 | 托管诊断 | 完整地址 | `POST {Base URL}`，见「架构」 | `Authorization: Bearer` |
 
-- 每种协议各有一份配置，切换协议不会互相覆盖。OpenAI 与 Anthropic 协议的 Base URL 可带查询参数。
+- 每种协议各有一份配置，切换协议不会互相覆盖。除托管诊断外，Base URL 中的查询参数会保留在每个请求中。
 - **自定义请求头**：随诊断、测试连接和模型列表一起发送，不会按域名自动添加。
 - **优先级**：填写了 API Key 时，忽略同名的自定义密钥请求头；API Key 为空时，可用自定义的 `Authorization`、`x-api-key` 或 `x-goog-api-key` 鉴权。Anthropic 协议的 `anthropic-version`（`2023-06-01`）与 `anthropic-dangerous-direct-browser-access` 固定。
 - **不可自定义**：`Content-Type`、`Content-Length`、`Host`、`Cookie`、`Connection`、`Origin`、`Referer`、`Proxy-*`、`Sec-*`、`Access-Control-*` 等由浏览器控制的请求头（完整列表见 `src/providers/headers.ts`）。
 
 ### 模型列表
 
-打开设置、切换厂商或协议、修改 API Key 或 Base URL，以及保存之后，自动读取接口的模型列表，从输入框右侧的下拉列表中选择；也可直接输入模型名。自动读取不会改动已填的模型，不弹出授权请求，失败时不提示。「刷新模型」会在需要时申请域名授权，并显示失败原因。托管诊断没有模型列表。
+打开设置、切换厂商或协议、修改 API Key、请求头或 Base URL，以及测试连接、保存之后，自动读取接口的模型列表，从输入框右侧的下拉列表中选择；也可直接输入模型名。自动读取不会改动已填的模型，不弹出授权请求，失败时不提示。Base URL 换到另一来源（协议、域名或端口不同）后，原有的 API Key 与请求头不会自动发往新地址，须重新填写，或点击「刷新模型」「测试连接」「保存」。「刷新模型」会在需要时申请域名授权，并显示失败原因。托管诊断没有模型列表。
 
 ### 页内状态
 

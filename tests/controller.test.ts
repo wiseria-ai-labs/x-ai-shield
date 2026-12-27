@@ -227,6 +227,25 @@ describe('Controller', () => {
     expect(status()).toEqual(['human', '真人 · AI 20%']);
   });
 
+  it('keeps the keyboard focus on a shield that changes, without scrolling or taking it', async () => {
+    await start(timeline(tweet('1'), tweet('2')), { autoScan: false });
+    const focused = () => document.activeElement?.shadowRoot?.activeElement;
+    answer = (r) => ({ postId: r.post.postId, status: 'pending' });
+    shield(card(0))!.focus();
+    click('shield', 'button', card(0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status(card(0))[0]).toBe('scanning');
+    expect(focused()).toBe(shield(card(0)));
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+    pushResult('1', record(88));
+    expect(status(card(0))[0]).toBe('ai');
+    expect(focused()).toBe(shield(card(0)));
+    expect(focus.mock.calls).toEqual([[{ preventScroll: true }]]);
+    pushResult('2', record(20));
+    expect(status(card(1))[0]).toBe('human');
+    expect(focused()).toBe(shield(card(0)));
+  });
+
   it('stays silent about automatic failures but reports manual ones', async () => {
     answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'noApiKey' });
     await start(timeline(tweet('1')));

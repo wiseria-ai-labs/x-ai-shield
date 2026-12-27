@@ -2,8 +2,8 @@ import type { DiagnoseOptions, DiagnosisResult, PostInput } from '../shared/type
 import { BaseProvider, TunableRequest } from './base';
 import { ProviderError } from './errors';
 import { requestHeaders } from './headers';
-import { getJson, parseBody, trimSlash } from './http';
-import { parseModels } from './models';
+import { getJson, isBareHost, parseBody, splitQuery } from './http';
+import { mergeModels, parseModels } from './models';
 import { parseReply } from './parse';
 import { systemPrompt, userPrompt } from './prompt';
 import { GEMINI_RESPONSE_SCHEMA } from './schema';
@@ -11,6 +11,14 @@ import { GEMINI_RESPONSE_SCHEMA } from './schema';
 interface GeminiResponse {
   candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
 }
+
+/** A path below the versioned API root. Accepts that root or a bare host; a query applies to every endpoint. */
+export function geminiUrl(baseUrl: string, path: string): string {
+  const { base, query } = splitQuery(baseUrl);
+  return `${base}${isBareHost(base) ? '/v1beta' : ''}/${path}${query}`;
+}
+
+const withoutPrefix = (model: string) => model.replace(/^models\//, '');
 
 /** Least thinking each family allows. The two fields must never be sent together. */
 function thinkingConfig(model: string): object | undefined {
@@ -27,14 +35,16 @@ export class GeminiProvider extends BaseProvider {
   }
 
   async listModels(): Promise<string[]> {
-    const url = `${trimSlash(this.config.baseUrl)}/models?pageSize=1000`;
-    const ids = parseModels(await getJson(url, this.headers()));
-    return ids.map((id) => id.replace(/^models\//, ''));
+    const url = new URL(geminiUrl(this.config.baseUrl, 'models'));
+    url.searchParams.set('pageSize', '1000');
+    const ids = parseModels(await getJson(url.href, this.headers()));
+    // Merged again: a proxy may list a model both with and without the prefix.
+    return mergeModels(ids.map(withoutPrefix));
   }
 
   async diagnoseBatch(posts: PostInput[], opts: DiagnoseOptions = { language: 'zh' }): Promise<DiagnosisResult[]> {
-    const model = this.config.model.replace(/^models\//, '');
-    const url = `${trimSlash(this.config.baseUrl)}/models/${encodeURIComponent(model)}:generateContent`;
+    const model = withoutPrefix(this.config.model);
+    const url = geminiUrl(this.config.baseUrl, `models/${encodeURIComponent(model)}:generateContent`);
     const thinking = thinkingConfig(model);
     const res = await this.request.post(
       url,

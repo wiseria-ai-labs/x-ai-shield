@@ -26,9 +26,12 @@ export function getJson(url: string, headers: Record<string, string>): Promise<H
   return request(url, headers, { method: 'GET' });
 }
 
+/** Protocol versions and switches, worth reading in an error. Any other header may carry a credential. */
+const PUBLIC_HEADERS = new Set(['anthropic-version', 'anthropic-beta', 'anthropic-dangerous-direct-browser-access']);
+
 function secretsOf(url: string, headers: Record<string, string>): string[] {
   const values = Object.entries(headers)
-    .filter(([name]) => !/^anthropic-/i.test(name)) // versions and switches, worth reading in an error
+    .filter(([name]) => !PUBLIC_HEADERS.has(name.toLowerCase()))
     .flatMap(([, v]) => [v, v.replace(/^\w+\s+/, '')]); // with and without "Bearer"
   const params = URL.canParse(url) ? [...new URL(url).searchParams] : [];
   return [...values, ...params.filter(([name]) => /key|token|secret|sig|auth/i.test(name)).map(([, v]) => v)];
@@ -107,6 +110,9 @@ export function splitQuery(baseUrl: string): { base: string; query: string } {
   const [, path = '', query = ''] = /^([^?#]*)(\?[^#]*)?/.exec(baseUrl.trim())!;
   return { base: trimSlash(path), query };
 }
+
+/** Whether an address names a server only, so that the protocol's usual path has to be added. */
+export const isBareHost = (base: string): boolean => /^https?:\/\/[^/]+$/i.test(base);
 
 export function trimSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');

@@ -44,7 +44,10 @@ export function createHost(kind: HostKind): Host {
       if (content) content.replaceWith(next);
       else root.append(next);
       content = next;
-      if (hadFocus) (next as HTMLElement).querySelector?.<HTMLElement>('button')?.focus();
+      if (!hadFocus) return;
+      const target = next instanceof HTMLButtonElement ? next : (next as HTMLElement).querySelector?.<HTMLElement>('button');
+      // The user may have scrolled on while the diagnosis was running.
+      target?.focus({ preventScroll: true });
     },
   };
 }

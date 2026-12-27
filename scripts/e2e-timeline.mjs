@@ -123,8 +123,11 @@ try {
   step('themes and details popover');
 
   const n = calls.length;
-  await shield('105').click();
+  await shield('105').focus();
+  await x.keyboard.press('Enter');
   await shows('105', 'human', '真人 · AI 9%');
+  const focused = () => x.evaluate(() => document.activeElement?.shadowRoot?.activeElement?.dataset.state);
+  assert.equal(await focused(), 'human', 'the shield keeps the keyboard focus');
   assert.deepEqual(calls[n].ids, ['friend']);
   step('manual diagnosis of a skipped post');
 

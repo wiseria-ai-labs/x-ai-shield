@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configProblem, originPattern } from '../src/providers/config';
 import { anthropicUrl } from '../src/providers/anthropic';
+import { geminiUrl } from '../src/providers/gemini';
 import { PROVIDER_META, providerMeta } from '../src/providers/meta';
 import { chatCompletionsUrl, modelsUrl } from '../src/providers/openai';
 import type { ProviderError } from '../src/providers/errors';
@@ -93,6 +94,31 @@ describe('Gemini', () => {
     );
     await expect(gemini().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'authFailed' });
     await expect(gemini().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'rateLimited', retryAfterMs: 17_000 });
+  });
+
+  it.each([
+    ['https://g.test', 'https://g.test/v1beta/models'],
+    ['https://g.test/', 'https://g.test/v1beta/models'],
+    ['https://g.test:8443?k=v', 'https://g.test:8443/v1beta/models?k=v'],
+    ['https://g.test/v1beta', 'https://g.test/v1beta/models'],
+    ['https://g.test/v1beta//', 'https://g.test/v1beta/models'],
+    ['https://g.test/v1/?api-version=1', 'https://g.test/v1/models?api-version=1'],
+    ['https://g.test/v1beta#top', 'https://g.test/v1beta/models'],
+    ['https://g.test/v1beta?k=v#top', 'https://g.test/v1beta/models?k=v'],
+    ['https://p.test/gemini', 'https://p.test/gemini/models'],
+  ])('resolves %s', (base, full) => expect(geminiUrl(base, 'models')).toBe(full));
+
+  it.each(['gemini', 'custom_gemini'])('%s keeps a query in every request, and its secrets out of errors', async (id) => {
+    const denied = { status: 403, body: { error: { message: 'Key shortkey1 refused, version 2025' } } };
+    const f = mockFetch(denied, denied);
+    const provider = createProvider(id, { baseUrl: 'https://g.test/?key=shortkey1&api-version=2025&pageSize=5#x', apiKey: KEY, model: 'm' });
+    const detail = 'Key [redacted] refused, version 2025';
+    await expect(provider.listModels!()).rejects.toMatchObject({ code: 'authFailed', detail });
+    await expect(provider.diagnoseBatch(posts)).rejects.toMatchObject({ code: 'authFailed', detail });
+    expect(f.fn.mock.calls.map(([url]) => url)).toEqual([
+      'https://g.test/v1beta/models?key=shortkey1&api-version=2025&pageSize=1000',
+      'https://g.test/v1beta/models/m:generateContent?key=shortkey1&api-version=2025&pageSize=5',
+    ]);
   });
 });
 
@@ -275,6 +301,9 @@ describe('Anthropic', () => {
   it.each<[string, object, string | undefined]>([
     ['a refusal after some text', { ...claudeReply(JSON.stringify(local)), stop_reason: 'refusal', stop_details: { explanation: 'Not allowed' } }, 'Not allowed'],
     ['an answer that was cut short', { content: [{ type: 'thinking', thinking: '…' }], stop_reason: 'max_tokens' }, 'stop_reason: max_tokens'],
+    ['JSON that was cut short', { ...claudeReply('{"results":[{"postId":"1","sco'), stop_reason: 'max_tokens' }, 'stop_reason: max_tokens'],
+    ['prose instead of JSON', claudeReply('Sure, here you go'), 'stop_reason: end_turn'],
+    ['an error sent as HTTP 200', { type: 'error', error: { type: 'overloaded_error', message: `Upstream refused ${KEY}` } }, 'overloaded_error: Upstream refused [redacted]'],
     ['an odd body', { content: 'x' }, undefined],
   ])('explains %s', async (_, body, detail) => {
     mockFetch({ body });
@@ -293,6 +322,18 @@ describe('Anthropic', () => {
     mockFetch({ status, body: { type: 'error', error: { type, message: `Bad ${KEY}, anthropic-version 2023-06-01` } } });
     await expect(claude().diagnoseBatch(posts)).rejects.toMatchObject({
       code, status, detail: `${type}: Bad [redacted], anthropic-version 2023-06-01`,
+    });
+  });
+
+  it('redacts custom anthropic-* credentials, but not versions', async () => {
+    const headers = [
+      { name: 'Anthropic-Api-Key', value: 'plainword' },
+      { name: 'anthropic-auth-token', value: 'otherword' },
+      { name: 'anthropic-beta', value: 'some-beta-flag' },
+    ];
+    mockFetch({ status: 400, body: { error: { message: 'plainword, otherword; some-beta-flag needs 2023-06-01' } } });
+    await expect(claude({ headers }, 'custom_anthropic').diagnoseBatch(posts)).rejects.toMatchObject({
+      detail: '[redacted], [redacted]; some-beta-flag needs 2023-06-01',
     });
   });
 
@@ -492,6 +533,11 @@ describe('listModels', () => {
     const [url, init] = f.fn.mock.calls[0]!;
     expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000');
     expect(init.headers).toEqual({ 'x-goog-api-key': KEY });
+  });
+
+  it('lists a Gemini model once, with or without its prefix', async () => {
+    mockFetch({ body: { models: ['models/gemini-b', 'gemini-b', 'gemini-a', 'models/gemini-c'].map((name) => ({ name })) } });
+    expect(await gemini().listModels!()).toEqual(['gemini-a', 'gemini-b', 'gemini-c']);
   });
 
   it('reports failures', async () => {

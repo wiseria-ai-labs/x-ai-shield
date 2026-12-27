@@ -98,6 +98,32 @@ describe('Options', () => {
     expect(settings.activeProvider).toBe('custom_api');
   });
 
+  it('saves once per click and reports only on the form still shown', async () => {
+    const button = document.querySelector<HTMLButtonElement>('.btn.primary')!;
+    const saves = () => sent.filter((m) => m.type === 'page:settings');
+    const grants: ((granted: boolean) => void)[] = [];
+    request.mockImplementation(() => new Promise((r) => grants.push(r)));
+    button.focus();
+    await save();
+    expect(button.disabled).toBe(true);
+    await save();
+    expect(request).toHaveBeenCalledOnce();
+    grants[0]!(true);
+    await flush();
+    expect([saves().length, status(), button.disabled]).toEqual([1, '已保存', false]);
+    expect(document.activeElement).toBe(button);
+
+    for (const [i, granted] of [[1, true], [2, false]] as const) {
+      await choose('gemini');
+      await save();
+      await choose('custom_api');
+      grants[i]!(granted);
+      await flush();
+      expect([status(), button.disabled]).toEqual(['', false]);
+    }
+    expect(saves()).toHaveLength(2);
+  });
+
   const press = async (label: string) => {
     [...document.querySelectorAll('button')].find((b) => b.textContent === label)!.click();
     await flush();
@@ -197,8 +223,10 @@ describe('Options', () => {
       expect(settings.providers[m.id]).toMatchObject({ baseUrl: m.defaultBaseUrl, apiKey: 'test-key', model: m.defaultModel });
     });
 
-    it('shows both choices in English, where the two controls have the same name', async () => {
+    it('shows both choices in English, under different names', async () => {
       await choose('en');
+      const names = [...document.querySelectorAll('.form [role="radiogroup"]')].map((el) => el.getAttribute('aria-label'));
+      expect(names).toEqual(['Provider type', 'Provider', 'Protocol']);
       const checked = () => [...document.querySelectorAll<HTMLInputElement>('.form input:checked')].map((i) => i.value);
       expect(checked()).toEqual(['preset', 'gemini']);
       await choose('custom_gemini');
@@ -241,6 +269,31 @@ describe('Options', () => {
       await choose('opencode_go');
       expect(rows()).toEqual([[name, 'ses_mine']]);
       expect(settings.providers.opencode_go!.headers).toEqual([{ name, value: 'ses_mine' }]);
+    });
+
+    it('does not bring back a session that was removed', async () => {
+      const remove = () => document.querySelector<HTMLButtonElement>('.headers [aria-label="移除"]')!.click();
+      await choose('opencode_go');
+      remove();
+      await choose('gemini');
+      await choose('opencode_go');
+      expect(rows()).toEqual([]);
+      await choose('en');
+      await choose('zh');
+      expect(rows()).toEqual([]);
+      // Saved without a key first: then only the active provider tells it from the defaults.
+      for (const key of ['', 'test-key']) {
+        type('apiKey', key);
+        await save();
+        expect(settings.providers.opencode_go!.headers).toEqual([]);
+        await open(settings);
+        expect([input('apiKey').value, rows()]).toEqual([key, []]);
+      }
+      await choose('gemini');
+      await save();
+      await open(settings);
+      await choose('opencode_go');
+      expect(rows()).toEqual([]);
     });
   });
 
@@ -324,10 +377,137 @@ describe('Options', () => {
         await leave('apiKey');
         expect(offered()).toEqual(['a']);
         models('b');
-        type('baseUrl', 'https://proxy.test/v1');
+        type('baseUrl', 'https://api.openai.com/v2');
         expect(select().hidden).toBe(true);
         await leave('baseUrl');
         expect([offered(), input('model').value]).toEqual([['b'], 'gpt-4.1-mini']);
+      });
+
+      describe('but keeps credentials from another server', () => {
+        const last = () => lists().at(-1)!.config;
+        const stored = (over: object = {}) => ({
+          activeProvider: 'openai_compatible',
+          providers: { openai_compatible: { baseUrl: 'https://a.test/v1', apiKey: 'key-a', model: 'm', ...over } },
+        });
+        const editRow = async (i: number, name: string, value: string) => {
+          setRow(i, name, value);
+          document.querySelectorAll('.headers .with-button')[i]!.querySelector('.value')!.dispatchEvent(new Event('change'));
+          await flush();
+        };
+        const moveTo = async (url: string) => {
+          type('baseUrl', url);
+          await leave('baseUrl');
+        };
+
+        it('until the key is entered again', async () => {
+          await open(stored());
+          expect(lists()).toHaveLength(1);
+          models('b');
+          await moveTo('https://b.test/v1');
+          // Nor when the form is shown again.
+          await choose('en');
+          await choose('gemini');
+          await choose('openai_compatible');
+          expect(lists()).toHaveLength(1);
+          type('apiKey', 'key-b');
+          await leave('apiKey');
+          expect([last().baseUrl, last().apiKey, offered()]).toEqual(['https://b.test/v1', 'key-b', ['b']]);
+          // The new key belongs to b.test alone; another port is another server.
+          await moveTo('https://a.test/v1');
+          await moveTo('https://b.test:8443/v1');
+          expect(lists()).toHaveLength(2);
+          await moveTo('https://b.test/v2');
+          expect(lists()).toHaveLength(3);
+        });
+
+        it.each(['刷新模型', '测试连接', '保存'])('until %s is clicked', async (button) => {
+          await open(stored());
+          models('b');
+          await moveTo('https://b.test/v1');
+          expect(lists()).toHaveLength(1);
+          await press(button);
+          expect(lists()).toHaveLength(2);
+          expect([last().baseUrl, last().apiKey, offered()]).toEqual(['https://b.test/v1', 'key-a', ['b']]);
+          await moveTo('https://b.test/v2');
+          expect(lists()).toHaveLength(3);
+          await moveTo('https://a.test/v1');
+          expect(lists()).toHaveLength(3);
+        });
+
+        it('until every custom header is entered again or removed', async () => {
+          await open(stored({ headers: [{ name: 'X-One', value: 'a1' }, { name: 'X-Two', value: 'a2' }] }));
+          models('b');
+          await moveTo('https://b.test/v1');
+          type('apiKey', 'key-b');
+          await leave('apiKey');
+          await editRow(0, 'X-One', 'b1');
+          expect(lists()).toHaveLength(1);
+          document.querySelectorAll<HTMLButtonElement>('.headers [aria-label="移除"]')[1]!.click();
+          await flush();
+          expect(lists()).toHaveLength(2);
+          expect(last()).toMatchObject({ baseUrl: 'https://b.test/v1', apiKey: 'key-b', headers: [{ name: 'X-One', value: 'b1' }] });
+        });
+
+        it('which a session id is not', async () => {
+          await open({ activeProvider: 'opencode_go', providers: { opencode_go: { apiKey: 'key-a', headers: [{ name: 'x-opencode-session', value: 'ses_1' }] } } });
+          models('b');
+          await moveTo('https://b.test/v1');
+          expect(lists()).toHaveLength(1);
+          type('apiKey', 'key-b');
+          await leave('apiKey');
+          expect(last()).toMatchObject({ baseUrl: 'https://b.test/v1', apiKey: 'key-b' });
+        });
+
+        it('even if they were entered before there was an address', async () => {
+          await choose('openai_compatible');
+          const before = lists().length;
+          type('apiKey', 'key-a');
+          await leave('apiKey');
+          await moveTo('https://a.test/v1');
+          expect(lists()).toHaveLength(before + 1);
+          await moveTo('https://b.test/v1');
+          expect(lists()).toHaveLength(before + 1);
+        });
+      });
+
+      it('once a header has been edited', async () => {
+        await choose('openai_compatible');
+        type('baseUrl', 'https://a.test/v1');
+        await leave('baseUrl');
+        const before = lists().length;
+        models('a');
+        await press('添加');
+        setRow(0, 'Authorization', 'Basic test');
+        expect(lists()).toHaveLength(before);
+        document.querySelector('.headers .value')!.dispatchEvent(new Event('change'));
+        await flush();
+        expect(lists()).toHaveLength(before + 1);
+        expect(offered()).toEqual(['a']);
+      });
+
+      it('after testing has granted access', async () => {
+        await choose('deepseek');
+        type('apiKey', 'k');
+        await leave('apiKey');
+        reply = (m) => (m.type === 'page:listModels' ? { ok: true, models: ['deepseek-chat'] } : { ok: true, latencyMs: 5 });
+        await press('测试连接');
+        expect([status(), offered()]).toEqual(['连接成功 · 5ms', ['deepseek-chat']]);
+        const before = lists().length;
+        request.mockResolvedValue(false);
+        await choose('xai');
+        type('apiKey', 'k');
+        await press('测试连接');
+        expect(lists()).toHaveLength(before);
+      });
+
+      it('again after an empty list', async () => {
+        models();
+        await open({ providers: { gemini: { apiKey: 'k' } } });
+        expect([lists().length, select().hidden]).toEqual([1, true]);
+        models('a');
+        await choose('openai');
+        await choose('gemini');
+        expect(offered()).toEqual(['a']);
       });
 
       it('after saving has granted access', async () => {
@@ -359,13 +539,68 @@ describe('Options', () => {
         answers[0]!({ ok: true, models: ['old-host'] });
         await flush();
         expect(select().hidden).toBe(true);
-        await leave('baseUrl');
+        type('apiKey', 'k1');
+        await leave('apiKey');
         type('apiKey', 'k2');
         await leave('apiKey');
         answers[2]!({ ok: true, models: ['new-key'] });
         answers[1]!({ ok: true, models: ['old-key'] });
         await flush();
         expect(offered()).toEqual(['new-key']);
+      });
+
+      describe('and ignores an answer', () => {
+        let answers: ((r: unknown) => void)[];
+        const answer = async (i: number, ...ids: string[]) => {
+          answers[i]!({ ok: true, models: ids });
+          await flush();
+        };
+        beforeEach(async () => {
+          answers = [];
+          reply = () => new Promise((r) => answers.push(r));
+          const headers = [{ name: 'X-Team', value: 'a' }];
+          await open({
+            activeProvider: 'openai_compatible',
+            providers: { openai_compatible: { baseUrl: 'https://a.test/v1', apiKey: 'k', model: 'm', headers }, gemini: { apiKey: 'k' } },
+          });
+          expect(answers).toHaveLength(1);
+        });
+
+        it.each<[string, () => void]>([
+          ['the key is cleared', () => type('apiKey', '')],
+          ['the key is being edited', () => type('apiKey', 'k2')],
+          ['a header is being edited', () => setRow(0, 'X-Team', 'b')],
+          ['a header is removed', () => document.querySelector<HTMLButtonElement>('.headers [aria-label="移除"]')!.click()],
+        ])('once %s', async (_, change) => {
+          change();
+          await answer(0, 'old');
+          expect(offered()).toEqual([]);
+        });
+
+        it('but not because another model was typed', async () => {
+          type('model', 'other');
+          await answer(0, 'a');
+          expect(offered()).toEqual(['a']);
+        });
+
+        it('for the list of the provider now shown, but keeps it', async () => {
+          await choose('gemini');
+          await answer(1, 'gemini-x');
+          const [option] = select().options;
+          await answer(0, 'a');
+          expect(select().options[0]).toBe(option);
+          await choose('openai_compatible');
+          expect(offered()).toEqual(['a']);
+          expect(answers).toHaveLength(2);
+        });
+
+        it('without claiming that a refresh worked', async () => {
+          await press('刷新模型');
+          expect(status()).toBe('加载中…');
+          type('apiKey', 'k2');
+          await answer(1, 'a', 'b');
+          expect([status(), offered()]).toEqual(['', []]);
+        });
       });
     });
   });

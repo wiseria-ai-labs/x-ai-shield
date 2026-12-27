@@ -88,22 +88,32 @@ try {
   step('OpenCode Go comes with one session header');
 
   const offered = options.getByLabel('模型列表');
+  /** Leaves the field in between: a browser reports no change when it ends up as it was. */
+  const enterKey = async () => {
+    for (const key of ['', KEY]) {
+      await options.locator('#apiKey').fill(key);
+      await options.locator('#apiKey').blur();
+    }
+  };
   const list = ['deepseek-v4.1-flash-fast', 'mock-a', 'mock-b'];
   await options.locator('#baseUrl').fill(baseUrl);
   await options.locator('#baseUrl').blur();
+  await options.waitForTimeout(300);
+  assert.equal(requests.length, 0, 'a key entered for another server stays here');
+  await enterKey();
   // localhost is granted already, so the list appears without a click and without a status message.
   await offered.waitFor();
   assert.deepEqual(await offered.locator('option').allTextContents(), list);
   assert.equal(await status.textContent(), '');
   assert.deepEqual([requests.length, requests[0].url, requests[0].headers['x-opencode-session']], [1, '/v1/models', session]);
   await options.locator('#baseUrl').fill(baseUrl.replace('localhost', '127.0.0.1'));
-  await options.locator('#baseUrl').blur();
+  await enterKey();
   await options.waitForTimeout(300);
   assert.equal(requests.length, 1, 'nothing is sent to a host without access');
   assert.equal(await status.textContent(), '');
   await options.locator('#baseUrl').fill(baseUrl);
-  await options.locator('#baseUrl').blur();
-  await offered.waitFor();
+  await click('刷新模型');
+  await says('3 个模型');
   step('model list loads by itself where access is granted');
 
   await options.getByRole('group', { name: '自定义请求头' }).getByRole('button', { name: '添加' }).click();
@@ -115,8 +125,14 @@ try {
   assert.equal(requests.length, 0);
   await names.nth(1).fill('X-Team');
   await values.nth(1).fill('shield');
+  await values.nth(1).blur();
+  // Leaving an edited header reloads the model list.
+  for (let i = 0; i < 100 && requests.at(-1)?.headers['x-team'] !== 'shield'; i++) await options.waitForTimeout(20);
+  assert.deepEqual([requests.at(-1)?.url, requests.at(-1)?.headers['x-team']], ['/v1/models', 'shield']);
+  requests.length = 0;
   await click('测试连接');
   await says('连接成功');
+  assert.deepEqual(requests.map((r) => r.url), ['/v1/chat/completions']);
   assert.equal(requests[0].headers['x-opencode-session'], session);
   assert.equal(requests[0].headers['x-team'], 'shield');
   assert.equal(requests[0].headers['content-type'], 'application/json');
@@ -152,6 +168,8 @@ try {
   await options.getByText('Custom headers').waitFor();
   await options.waitForTimeout(300);
   await options.screenshot({ path: join(shots, 'provider-en.png') });
+  assert.deepEqual(await options.locator('.headers .name').evaluateAll((all) => all.map((el) => el.value)), ['X-Team'], 'a removed session stays removed');
+  await options.getByRole('radiogroup', { name: 'Provider type', exact: true }).waitFor();
   await options.getByText('中文', { exact: true }).click();
 
   broke = true;

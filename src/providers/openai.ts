@@ -2,7 +2,7 @@ import type { DiagnoseOptions, DiagnosisResult, PostInput } from '../shared/type
 import { BaseProvider, TunableRequest } from './base';
 import { errorDetail, sanitizeDetail } from './detail';
 import { ProviderError } from './errors';
-import { getJson, parseBody, splitQuery } from './http';
+import { getJson, isBareHost, parseBody, splitQuery } from './http';
 import { requestHeaders } from './headers';
 import { parseModels } from './models';
 import { parseReply } from './parse';
@@ -23,8 +23,7 @@ function splitBaseUrl(baseUrl: string): { base: string; query: string } {
   const { base, query } = splitQuery(baseUrl);
   const root = base.replace(/\/chat\/completions$/, '');
   if (root !== base) return { base: root, query };
-  const bareHost = /^https?:\/\/[^/]+$/.test(base);
-  return { base: `${base}${bareHost ? '/v1' : ''}`, query };
+  return { base: `${base}${isBareHost(base) ? '/v1' : ''}`, query };
 }
 
 /** Accepts a bare host, a versioned base such as ".../v1", or the full endpoint. */

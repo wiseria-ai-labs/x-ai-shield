@@ -1,7 +1,7 @@
 import { configProblem, originPattern } from '../../providers/config';
 import { checkHeaders, type HeaderIssue } from '../../providers/headers';
 import { listsModels, PROVIDER_META, providerMeta, type ProviderMeta } from '../../providers/meta';
-import { withSession } from '../../providers/presets';
+import { openingDrafts } from '../../providers/presets';
 import { h } from '../../shared/dom';
 import { normalizeHandle } from '../../shared/handles';
 import { errorText, t, type StringKey } from '../../shared/i18n';
@@ -26,20 +26,41 @@ interface ProviderForm {
   models: Record<string, string[]>;
   /** Number of the latest model request per provider; answers to earlier ones are ignored. */
   requests: Record<string, number>;
+  /**
+   * Origin that each credential was entered, saved or last sent for. A draft
+   * stands for its API key. Without an entry, it does not belong anywhere yet.
+   */
+  origins: WeakMap<ProviderConfig | CustomHeader, string>;
 }
 
-function newForm({ activeProvider, providers }: Settings): ProviderForm {
+const originOf = (url: string): string | undefined => (URL.canParse(url) ? new URL(url).origin : undefined);
+
+/** Whether two configurations ask the same server with the same credentials. */
+const sameAccess = (a: ProviderConfig, b: ProviderConfig): boolean => {
+  const access = ({ baseUrl, apiKey, headers }: ProviderConfig) => JSON.stringify([baseUrl, apiKey, headers]);
+  return access(a) === access(b);
+};
+
+function newForm(settings: Settings): ProviderForm {
+  const { activeProvider, providers } = settings;
   const configured = (id: string) => !!(providers[id]!.apiKey || (!providerMeta(id)!.defaultBaseUrl && providers[id]!.baseUrl));
   const first = (group: Group) => {
     const ids = PROVIDER_META.filter((m) => m.group === group).map((m) => m.id);
     return ids.find((id) => id === activeProvider) ?? ids.find(configured) ?? ids[0]!;
   };
+  const drafts = openingDrafts(settings);
+  const origins: ProviderForm['origins'] = new WeakMap();
+  for (const draft of Object.values(drafts)) {
+    const origin = originOf(draft.baseUrl);
+    if (origin) for (const credential of [draft, ...(draft.headers ?? [])]) origins.set(credential, origin);
+  }
   return {
     selected: activeProvider,
     last: { preset: first('preset'), custom: first('custom') },
-    drafts: structuredClone(providers),
+    drafts,
     models: {},
     requests: {},
+    origins,
   };
 }
 
@@ -112,7 +133,9 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
       el.addEventListener('input', () => {
         header[part] = el.value;
         el.parentElement!.removeAttribute('data-invalid');
+        bind([header]);
       });
+      el.addEventListener('change', () => autoLoadModels(true));
       return el;
     };
     const remove = btn('×', () => {
@@ -120,6 +143,7 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
       draft.headers = draft.headers?.filter((x) => x !== header);
       showHeaders();
       addHeader.focus();
+      autoLoadModels(true);
     });
     remove.setAttribute('aria-label', t(l, 'common.remove'));
     return h('div', { class: 'with-button' }, cell('name'), cell('value'), remove);
@@ -153,7 +177,7 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
   const load = () => {
     const { selected } = edit;
     const meta = providerMeta(selected)!;
-    const draft = (edit.drafts[selected] = withSession(selected, edit.drafts[selected]!));
+    const draft = edit.drafts[selected]!;
     edit.last[meta.group] = selected;
     group.set(meta.group);
     for (const id of ['preset', 'custom'] as const) {
@@ -178,7 +202,9 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     const draft = edit.drafts[edit.selected]!;
     // A list from another server says nothing about this one.
     if (draft.baseUrl !== baseUrl.value) delete edit.models[edit.selected];
+    const newKey = draft.apiKey !== apiKey.value;
     Object.assign(draft, { baseUrl: baseUrl.value, apiKey: apiKey.value, model: model.value });
+    if (newKey) bind([draft]);
     showModels();
   };
   for (const el of [baseUrl, apiKey, model]) el.addEventListener('input', sync);
@@ -198,6 +224,23 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     };
     return { config, issues };
   };
+  /** Notes that these credentials of the selected provider are meant for the server now in the form. */
+  const bind = (credentials: (ProviderConfig | CustomHeader)[]) => {
+    const origin = originOf(configOf(edit.selected).config.baseUrl);
+    for (const c of credentials) origin ? edit.origins.set(c, origin) : edit.origins.delete(c);
+  };
+  /** The API key, if any, and the custom headers, except for a mere session id. */
+  const credentialsOf = (id: string) => {
+    const draft = edit.drafts[id]!;
+    const headers = (draft.headers ?? []).filter((x) => x.name.trim().toLowerCase() !== providerMeta(id)!.sessionHeader);
+    return [...(draft.apiKey.trim() ? [draft] : []), ...headers];
+  };
+  /** Whether a credential belongs to another server, which only a click may override. */
+  const hasForeign = (id: string): boolean => {
+    const origin = originOf(configOf(id).config.baseUrl);
+    return credentialsOf(id).some((c) => (edit.origins.get(c) ?? origin) !== origin);
+  };
+
   /** The form as it would be saved, or undefined after pointing out a header that cannot be sent. */
   const read = (): ProviderConfig | undefined => {
     const { config, issues } = configOf(edit.selected);
@@ -210,23 +253,29 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
 
   /**
    * Host access is requested here because Chrome only shows the prompt while
-   * handling a click; nothing may be awaited before this call.
+   * handling a click; nothing may be awaited before this call. The same click
+   * says that the credentials in the form are meant for this server.
    */
-  const requestAccess = (config: ProviderConfig): Promise<boolean> =>
-    chrome.permissions.request({ origins: [originPattern(config.baseUrl)] }).catch(() => false);
+  const requestAccess = (config: ProviderConfig): Promise<boolean> => {
+    bind(credentialsOf(edit.selected));
+    return chrome.permissions.request({ origins: [originPattern(config.baseUrl)] }).catch(() => false);
+  };
 
   const save = btn(t(l, 'common.save'), () => void onSave(), 'btn primary');
   const test = btn(t(l, 'provider.testConnection'), () => void onTest());
   const refreshModels = btn(t(l, 'provider.refreshModels'), () => void onRefreshModels());
 
-  /** Asks for the model list and offers it. Only ever fills the list, never the model field. */
-  const fetchModels = async (id: string, config: ProviderConfig): Promise<ModelListResult> => {
+  /**
+   * Asks for the model list and offers it. Only ever fills the list, never the
+   * model field. Resolves to undefined when the answer came too late to matter.
+   */
+  const fetchModels = async (id: string, config: ProviderConfig): Promise<ModelListResult | undefined> => {
     const request = (edit.requests[id] = (edit.requests[id] ?? 0) + 1);
     const result = await send({ type: 'page:listModels', providerId: id, config });
-    const current = request === edit.requests[id] && configOf(id).config.baseUrl === config.baseUrl;
-    if (result?.ok && current) {
+    if (request !== edit.requests[id] || !sameAccess(configOf(id).config, config)) return undefined;
+    if (result?.ok) {
       edit.models[id] = result.models;
-      showModels();
+      if (edit.selected === id) showModels();
     }
     return result ?? { ok: false, errorCode: 'network' };
   };
@@ -236,10 +285,23 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
    */
   const autoLoadModels = (again = false) => {
     const { selected } = edit;
-    if (!listsModels(providerMeta(selected)!) || (edit.models[selected] && !again)) return;
+    if (!listsModels(providerMeta(selected)!) || (edit.models[selected]?.length && !again)) return;
     const { config, issues } = configOf(selected);
-    if (issues.length || configProblem(selected, { ...config, model: '-' })) return;
+    if (issues.length || configProblem(selected, { ...config, model: '-' }) || hasForeign(selected)) return;
+    bind(credentialsOf(selected));
     fetchModels(selected, config).catch(() => undefined);
+  };
+
+  /** Disables a button until its action is done, without taking the focus from keyboard users. */
+  const whileBusy = async (button: HTMLButtonElement, action: () => Promise<void>) => {
+    const hadFocus = document.activeElement === button;
+    button.disabled = true;
+    try {
+      await action();
+    } finally {
+      button.disabled = false;
+      if (hadFocus && document.activeElement === document.body) button.focus({ preventScroll: true });
+    }
   };
 
   const onSave = async () => {
@@ -248,20 +310,28 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     if (!config) return;
     const problem = configProblem(selected, config);
     if (problem === 'customUrlRequired') return report(errorText(l, problem), 'bad');
-    // Without host access every request would fail, so keep whatever works now.
-    if (!(await requestAccess(config))) return report(errorText(l, 'permission'), 'bad');
-    await patch({ activeProvider: selected, providers: { [selected]: config } });
-    if (problem) report(errorText(l, problem), 'bad');
-    else report(t(l, 'common.saved'), 'ok');
-    // Access to the host may have been granted just now.
-    if (edit.selected === selected) autoLoadModels();
+    await whileBusy(save, async () => {
+      // Without host access every request would fail, so keep whatever works now.
+      const granted = await requestAccess(config);
+      if (granted) await patch({ activeProvider: selected, providers: { [selected]: config } });
+      // The outcome belongs to a form that is no longer shown.
+      if (edit.selected !== selected) return;
+      const failure = granted ? problem : 'permission';
+      if (failure) report(errorText(l, failure), 'bad');
+      else report(t(l, 'common.saved'), 'ok');
+      // Access to the host may have been granted just now.
+      if (granted) autoLoadModels();
+    });
   };
 
-  /** Runs a request with the unsaved form. `ask` resolves to the message to show; `failed` words an error. */
+  /**
+   * Runs a request with the unsaved form. `ask` resolves to the message to show,
+   * or to undefined when there is none; `failed` words an error.
+   */
   const probe = async (
     button: HTMLButtonElement,
     [busy, failed]: [StringKey, StringKey],
-    ask: (providerId: string, config: ProviderConfig) => Promise<{ ok: string } | { errorCode?: ErrorCode; errorMessage?: string }>,
+    ask: (providerId: string, config: ProviderConfig) => Promise<{ ok: string } | { errorCode?: ErrorCode; errorMessage?: string } | undefined>,
     ignore?: ErrorCode,
   ) => {
     const { selected } = edit;
@@ -271,22 +341,24 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
       report(t(l, failed, { error: [errorText(l, code), detail].filter(Boolean).join(' · ') }), 'bad');
     const problem = configProblem(selected, config);
     if (problem && problem !== ignore) return fail(problem);
-    button.disabled = true;
     report(t(l, busy));
-    try {
+    await whileBusy(button, async () => {
       const granted = await requestAccess(config);
       const r = granted ? await ask(selected, config) : { errorCode: 'permission' as const };
       // The answer belongs to a form that is no longer shown.
       if (edit.selected !== selected) return;
-      if ('ok' in r) report(r.ok, 'ok');
+      if (!r) {
+        // Something else may have been reported in the meantime.
+        if (status.textContent === t(l, busy)) report('');
+      } else if ('ok' in r) report(r.ok, 'ok');
       else fail(r.errorCode ?? 'network', r.errorMessage);
-    } finally {
-      button.disabled = false;
-    }
+    });
   };
 
   const onTest = () =>
     probe(test, ['provider.testing', 'provider.testFail'], async (providerId, config) => {
+      // Access to the host may have been granted just now.
+      if (edit.selected === providerId) autoLoadModels();
       const { ok, latencyMs, ...error } = await send({ type: 'page:testProvider', providerId, config });
       return ok ? { ok: t(l, 'provider.testOk', { ms: latencyMs }) } : error;
     });
@@ -297,6 +369,7 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
       ['provider.loadingModels', 'provider.loadModelsFail'],
       async (providerId, config) => {
         const r = await fetchModels(providerId, config);
+        if (!r) return undefined;
         if (!r.ok) return { errorCode: r.errorCode, errorMessage: r.errorMessage };
         return { ok: t(l, 'provider.modelCount', { count: r.models.length }) };
       },
@@ -308,7 +381,7 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     load();
   };
   const group = segmented<Group>(
-    t(l, 'options.section.provider'),
+    t(l, 'provider.group'),
     [
       { value: 'preset', label: t(l, 'provider.group.presets') },
       { value: 'custom', label: t(l, 'provider.customApi') },

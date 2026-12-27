@@ -49,6 +49,7 @@
 |---|---|---|
 | `options.title` | X AI Shield 设置 | X AI Shield Settings |
 | `options.section.provider` | 模型与接口 | Provider |
+| `provider.group`（仅无障碍名称） | 模型与接口 | Provider type |
 | `provider.select` | 服务商 | Provider |
 | `provider.group.presets` | 预设厂商 | Presets |
 | `provider.preset.openCodeGo` | OpenCode Go | OpenCode Go |
