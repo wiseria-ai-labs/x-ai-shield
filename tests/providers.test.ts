@@ -1,0 +1,265 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { configProblem, originPattern } from '../src/providers/config';
+import { PROVIDER_META } from '../src/providers/meta';
+import { chatCompletionsUrl } from '../src/providers/openai';
+import { cleanReason, parseResults } from '../src/providers/parse';
+import { createProvider } from '../src/providers/registry';
+import { post, result } from './helpers';
+
+const KEY = 'sk-secret-123';
+const posts = [post('1890123456789012345'), post('2')];
+const good = { results: posts.map((p, i) => result(p.postId, i ? 10 : 88)) };
+
+function mockFetch(...replies: { status?: number; body: unknown; headers?: Record<string, string> }[]) {
+  const fn = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
+  for (const { status = 200, body, headers } of replies) {
+    fn.mockResolvedValueOnce(
+      new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers }),
+    );
+  }
+  vi.stubGlobal('fetch', fn);
+  return {
+    fn,
+    call: (i = 0) => {
+      const [url, init] = fn.mock.calls[i]!;
+      return { url, init, headers: init.headers as Record<string, string>, body: JSON.parse(init.body as string) };
+    },
+  };
+}
+
+const gemini = (model = 'gemini-2.5-flash') =>
+  createProvider('gemini', { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/', apiKey: KEY, model });
+const openai = (apiKey = KEY) =>
+  createProvider('openai_compatible', { baseUrl: 'https://api.openai.com/v1', apiKey, model: 'gpt-4o-mini' });
+const custom = (model = '') =>
+  createProvider('custom_api', { baseUrl: 'https://api.example.com/v1/diagnose', apiKey: KEY, model });
+
+const geminiReply = (text: string) => ({ candidates: [{ content: { parts: [{ text }] } }] });
+const chatReply = (content: string) => ({ choices: [{ message: { content } }] });
+
+describe('Gemini', () => {
+  it('builds a structured-output request with the key in a header only', async () => {
+    const f = mockFetch({ body: geminiReply(JSON.stringify(good)) });
+    const out = await gemini().diagnoseBatch(posts, { language: 'zh' });
+    const { url, headers, body, init } = f.call();
+    expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent');
+    expect(headers['x-goog-api-key']).toBe(KEY);
+    expect(url + init.body).not.toContain(KEY);
+    expect(init).toMatchObject({ method: 'POST', credentials: 'omit', redirect: 'error' });
+    expect(body.generationConfig).toMatchObject({
+      responseMimeType: 'application/json',
+      temperature: 0.1,
+      thinkingConfig: { thinkingBudget: 0 },
+      responseSchema: { type: 'OBJECT', required: ['results'] },
+    });
+    expect(body.systemInstruction.parts[0].text).toContain('Simplified Chinese');
+    expect(body.systemInstruction.parts[0].text).not.toContain('{{');
+    expect(JSON.parse(body.contents[0].parts[0].text).posts[0]).toMatchObject({ postId: posts[0]!.postId });
+    expect(out).toEqual(good.results);
+  });
+
+  it('uses the parameters each model family accepts', async () => {
+    const f = mockFetch(
+      { body: geminiReply(JSON.stringify(good)) },
+      { body: geminiReply(JSON.stringify(good)) },
+    );
+    await gemini('gemini-3.5-flash-lite').diagnoseBatch(posts);
+    await gemini('gemini-2.5-pro').diagnoseBatch(posts);
+    expect(f.call(0).body.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'minimal' });
+    expect(f.call(0).body.generationConfig).not.toHaveProperty('temperature');
+    expect(f.call(1).body.generationConfig).not.toHaveProperty('thinkingConfig');
+  });
+
+  it('skips thought parts and rejects blocked replies', async () => {
+    mockFetch(
+      { body: { candidates: [{ content: { parts: [{ text: 'hmm', thought: true }, { text: JSON.stringify(good) }] } }] } },
+      { body: { promptFeedback: { blockReason: 'SAFETY' } } },
+    );
+    expect(await gemini().diagnoseBatch(posts)).toHaveLength(2);
+    await expect(gemini().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'invalidResponse' });
+  });
+
+  it('recognizes an invalid key reported as 400, and the retry delay in a 429 body', async () => {
+    mockFetch(
+      { status: 400, body: { error: { details: [{ reason: 'API_KEY_INVALID' }] } } },
+      { status: 429, body: { error: { details: [{ retryDelay: '17s' }] } } },
+    );
+    await expect(gemini().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'authFailed' });
+    await expect(gemini().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'rateLimited', retryAfterMs: 17_000 });
+  });
+});
+
+describe('OpenAI-compatible', () => {
+  it('builds a JSON-mode chat request', async () => {
+    const f = mockFetch({ body: chatReply('```json\n' + JSON.stringify(good) + '\n```') });
+    const out = await openai().diagnoseBatch(posts, { language: 'en' });
+    const { url, headers, body } = f.call();
+    expect(url).toBe('https://api.openai.com/v1/chat/completions');
+    expect(headers.Authorization).toBe(`Bearer ${KEY}`);
+    expect(body).toMatchObject({ model: 'gpt-4o-mini', temperature: 0.1, response_format: { type: 'json_object' } });
+    expect(body.messages.map((m: { role: string }) => m.role)).toEqual(['system', 'user']);
+    expect(body.messages[0].content).toContain('concise English');
+    expect(out).toHaveLength(2);
+  });
+
+  it.each([
+    ['https://api.deepseek.com', 'https://api.deepseek.com/v1/chat/completions'],
+    ['https://openrouter.ai/api/v1/', 'https://openrouter.ai/api/v1/chat/completions'],
+    ['http://localhost:11434/v1', 'http://localhost:11434/v1/chat/completions'],
+    ['https://x.test/v1/chat/completions', 'https://x.test/v1/chat/completions'],
+  ])('resolves %s', (base, full) => expect(chatCompletionsUrl(base)).toBe(full));
+
+  it('drops parameters a model rejects, once each, and remembers', async () => {
+    const f = mockFetch(
+      { status: 400, body: { error: { message: "Unsupported value: 'temperature'" } } },
+      { status: 400, body: { error: { message: 'response_format is not supported' } } },
+      { body: chatReply(JSON.stringify(good)) },
+      { body: chatReply(JSON.stringify(good)) },
+    );
+    const provider = openai();
+    await provider.diagnoseBatch(posts);
+    await provider.diagnoseBatch(posts);
+    expect(f.fn).toHaveBeenCalledTimes(4);
+    expect(f.call(3).body).not.toHaveProperty('temperature');
+    expect(f.call(3).body).not.toHaveProperty('response_format');
+
+    const g = mockFetch(
+      { status: 400, body: 'temperature' },
+      { status: 400, body: 'temperature' },
+    );
+    await expect(openai().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'http', status: 400 });
+    expect(g.fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('omits the auth header without a key', async () => {
+    const f = mockFetch({ body: chatReply(JSON.stringify(good)) });
+    await openai('').diagnoseBatch(posts);
+    expect(f.call().headers).not.toHaveProperty('Authorization');
+  });
+});
+
+describe('Custom API', () => {
+  it('speaks the hosted contract', async () => {
+    const f = mockFetch({ body: good }, { body: good });
+    expect(await custom().diagnoseBatch(posts, { language: 'en' })).toEqual(good.results);
+    const { url, headers, body } = f.call();
+    expect(url).toBe('https://api.example.com/v1/diagnose');
+    expect(headers.Authorization).toBe(`Bearer ${KEY}`);
+    expect(body).toEqual({ version: '0.1', language: 'en', posts });
+    await custom('v2').diagnoseBatch(posts);
+    expect(f.call(1).body.model).toBe('v2');
+  });
+});
+
+describe('failures', () => {
+  it.each([
+    [401, 'authFailed'],
+    [403, 'authFailed'],
+    [404, 'http'],
+    [429, 'rateLimited'],
+    [503, 'server'],
+  ])('maps HTTP %i to %s', async (status, code) => {
+    mockFetch({ status, body: 'nope' });
+    await expect(custom().diagnoseBatch(posts)).rejects.toMatchObject({ code, status });
+  });
+
+  it('reads Retry-After', async () => {
+    mockFetch({ status: 429, body: '', headers: { 'retry-after': '4' } });
+    await expect(openai().diagnoseBatch(posts)).rejects.toMatchObject({ retryAfterMs: 4000 });
+  });
+
+  it('distinguishes network errors from timeouts', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
+    await expect(custom().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'network' });
+
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', (_: string, init: RequestInit) =>
+      new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(new Error('aborted')))),
+    );
+    const pending = expect(custom().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'timeout' });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await pending;
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it('reports a connection test without leaking the server reply', async () => {
+    mockFetch({ status: 401, body: `Incorrect API key provided: ${KEY}` }, { body: { results: [result('1', 5)] } });
+    const bad = await custom().testConnection();
+    expect(bad).toMatchObject({ ok: false, errorCode: 'authFailed', errorMessage: 'HTTP 401' });
+    expect(JSON.stringify(bad)).not.toContain(KEY);
+    expect(await custom().testConnection()).toMatchObject({ ok: true });
+  });
+});
+
+describe('parseResults', () => {
+  const parse = (results: unknown[]) => parseResults({ results }, posts, 'zh');
+
+  it('clamps scores and derives the verdict from them', () => {
+    const [a, b] = parse([
+      { postId: posts[0]!.postId, score: 140.4, verdict: 'human', reason: 'x', signals: [] },
+      { postId: '2', score: '49.6', verdict: 'ai', reason: 'x', signals: [] },
+    ]);
+    expect(a).toMatchObject({ score: 100, verdict: 'ai' });
+    expect(b).toMatchObject({ score: 50, verdict: 'uncertain' });
+  });
+
+  it('keeps the valid part of a partial, padded or duplicated reply', () => {
+    expect(parse([null, { postId: '2', score: 5 }, { postId: '2', score: 99 }, { postId: 'other', score: 9 }])).toEqual([
+      { postId: '2', score: 5, verdict: 'human', reason: '', signals: [] },
+    ]);
+  });
+
+  it('does not read a missing score as zero', () => {
+    for (const score of [null, undefined, '', 'high', NaN, [], true]) {
+      expect(() => parse([{ postId: '2', score }])).toThrow('invalidResponse');
+    }
+  });
+
+  it('filters signals and tidies the reason', () => {
+    const [r] = parse([
+      {
+        postId: '2',
+        score: 80,
+        reason: ' 多行\n理由\u202E ',
+        signals: ['en_thread_boi', 'en_thread_boi', '<b>', 7, 'low_info_filler', 'zh_ai_cadence', 'en_reply_bot', 'zh_content_farm'],
+      },
+    ]);
+    expect(r!.reason).toBe('多行 理由');
+    expect(r!.signals).toEqual(['en_thread_boi', 'low_info_filler', 'zh_ai_cadence', 'en_reply_bot']);
+    expect(Array.from(cleanReason('长'.repeat(40), 'zh'))).toHaveLength(24);
+    expect(cleanReason('a'.repeat(80), 'en')).toHaveLength(60);
+  });
+
+  it('finds JSON wrapped in prose and rejects garbage', () => {
+    expect(parseResults(`Here you go: ${JSON.stringify(good)} Enjoy!`, posts, 'zh')).toHaveLength(2);
+    for (const bad of ['', 'nope', '{"results":', '{"results":{}}', 'null']) {
+      expect(() => parseResults(bad, posts, 'zh')).toThrow('invalidResponse');
+    }
+  });
+});
+
+describe('configuration', () => {
+  const problem = (id: string, baseUrl: string, apiKey = '', model = 'm') =>
+    configProblem(id, { baseUrl, apiKey, model });
+
+  it('knows what each provider needs', () => {
+    expect(problem('gemini', 'https://g.test')).toBe('noApiKey');
+    expect(problem('gemini', 'https://g.test', 'k')).toBeNull();
+    expect(problem('openai_compatible', 'https://o.test')).toBe('noApiKey');
+    expect(problem('openai_compatible', 'http://localhost:11434/v1')).toBeNull();
+    expect(problem('openai_compatible', 'https://o.test', 'k', '')).toBe('modelRequired');
+    expect(problem('custom_api', '')).toBe('customUrlRequired');
+    expect(problem('custom_api', 'https://c.test', '', '')).toBeNull();
+  });
+  it('refuses to send keys over plain HTTP', () => {
+    expect(problem('custom_api', 'http://c.test', 'k')).toBe('customUrlRequired');
+  });
+  it('asks for one host on any port', () => {
+    expect(originPattern('http://localhost:11434/v1')).toBe('http://localhost/*');
+  });
+  it('has a factory for every listed provider', () => {
+    for (const m of PROVIDER_META) {
+      expect(createProvider(m.id, { baseUrl: '', apiKey: '', model: '' }).id).toBe(m.id);
+    }
+  });
+});

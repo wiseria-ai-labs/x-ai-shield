@@ -1,0 +1,166 @@
+import { describe, expect, it } from 'vitest';
+import { ACCOUNT_TTL_MS, AccountStats } from '../src/background/accountStats';
+import { DailyStats } from '../src/background/dailyStats';
+import { POST_TTL_MS, PostCache } from '../src/background/postCache';
+import { normalizeHandle } from '../src/shared/handles';
+import { normalizeLists, normalizeSettings } from '../src/shared/settings';
+import { effectiveVerdict } from '../src/shared/verdict';
+import { MemoryKV, result } from './helpers';
+
+const rec = (score = 80) => ({ ...result('x', score), source: 'gemini' });
+
+describe('PostCache', () => {
+  it('expires entries after the TTL, measured from diagnosis not access', () => {
+    let now = 1000;
+    const cache = new PostCache(new MemoryKV(), () => now);
+    cache.set('1', rec());
+    now += POST_TTL_MS - 1;
+    expect(cache.get('1')).toMatchObject({ score: 80, cached: true });
+    now += 1;
+    expect(cache.get('1')).toBeUndefined();
+    expect(cache.size).toBe(0);
+  });
+
+  it('evicts the least recently used entry', async () => {
+    const kv = new MemoryKV();
+    let now = 0;
+    const cache = new PostCache(kv, () => ++now, 2);
+    cache.set('a', rec());
+    cache.set('b', rec());
+    await cache.flush();
+    cache.get('a');
+    cache.set('c', rec());
+    await cache.flush();
+    expect(cache.get('b')).toBeUndefined();
+    expect(cache.get('a')).toBeDefined();
+    expect([...kv.data.keys()].sort()).toEqual(['pc:a', 'pc:c']);
+  });
+
+  it('restores recency order and drops expired or corrupt rows on load', async () => {
+    const kv = new MemoryKV();
+    let now = 0;
+    const first = new PostCache(kv, () => ++now);
+    for (const id of ['a', 'b', 'c']) first.set(id, rec());
+    first.get('a');
+    await first.flush();
+    await kv.set({ 'pc:bad': { score: 'x' } });
+
+    const second = new PostCache(kv, () => ++now, 2);
+    second.load(await kv.get(null));
+    await second.flush();
+    expect([...kv.data.keys()].sort()).toEqual(['pc:a', 'pc:c']);
+  });
+
+  it('writes only what changed', async () => {
+    const kv = new MemoryKV();
+    const cache = new PostCache(kv);
+    cache.set('a', rec());
+    cache.set('b', rec());
+    await cache.flush();
+    kv.writes = [];
+    cache.set('b', rec(10));
+    await cache.flush();
+    expect(kv.writes).toEqual(['pc:b']);
+    await cache.clear();
+    expect(kv.data.size).toBe(0);
+  });
+});
+
+describe('AccountStats', () => {
+  it('escalates on N distinct posts', () => {
+    const s = new AccountStats(new MemoryKV());
+    s.recordHit('bot', '1');
+    s.recordHit('bot', '1');
+    s.recordHit('bot', '2');
+    expect(s.isEscalated('bot', 3)).toBe(false);
+    s.recordHit('bot', '3');
+    expect(s.isEscalated('bot', 3)).toBe(true);
+    expect(s.escalated(3)).toEqual([{ handle: 'bot', hits: 3 }]);
+    expect(s.isEscalated('bot', 4)).toBe(false);
+  });
+
+  it('forgets hits older than 30 days and cleared posts', () => {
+    let now = 0;
+    const s = new AccountStats(new MemoryKV(), () => now);
+    s.recordHit('bot', '1');
+    now = ACCOUNT_TTL_MS / 2;
+    s.recordHit('bot', '2');
+    expect(s.isEscalated('bot', 2)).toBe(true);
+    now = ACCOUNT_TTL_MS;
+    expect(s.isEscalated('bot', 2)).toBe(false);
+    s.recordHit('bot', '3');
+    s.removeHit('bot', '2');
+    expect(s.isEscalated('bot', 2)).toBe(false);
+  });
+
+  it('caps accounts and survives a reload', async () => {
+    const kv = new MemoryKV();
+    let now = 0;
+    const s = new AccountStats(kv, () => ++now, 2);
+    s.recordHit('a', '1');
+    s.recordHit('b', '1');
+    s.recordHit('a', '2');
+    s.recordHit('c', '1');
+    await s.flush();
+    const t = new AccountStats(kv, () => ++now);
+    t.load(await kv.get(null));
+    expect(t.escalated(1).map((x) => x.handle)).toEqual(['c', 'a']);
+    t.reset('a');
+    expect(t.isEscalated('a', 1)).toBe(false);
+  });
+});
+
+describe('DailyStats', () => {
+  it('deduplicates, unflags after a re-diagnosis, and resets at local midnight', async () => {
+    const kv = new MemoryKV();
+    let now = new Date(2026, 11, 27, 23, 59).getTime();
+    const s = new DailyStats(kv, () => now);
+    s.recordScan('1', true);
+    s.recordScan('1', true);
+    s.recordScan('2', false);
+    s.recordCacheHit('1');
+    expect(s.counts()).toEqual({ scanned: 2, flagged: 1, cacheHits: 1 });
+    s.recordScan('1', false);
+    expect(s.counts().flagged).toBe(0);
+    await s.flush();
+
+    const same = new DailyStats(kv, () => now);
+    same.load(await kv.get(null));
+    expect(same.counts().scanned).toBe(2);
+    now += 2 * 60_000;
+    expect(same.counts()).toEqual({ scanned: 0, flagged: 0, cacheHits: 0 });
+  });
+});
+
+describe('settings', () => {
+  it('has the agreed defaults', () => {
+    expect(normalizeSettings(undefined)).toMatchObject({
+      enabled: true,
+      autoScan: true,
+      mode: 'badge',
+      threshold: 75,
+      reasonLang: 'zh',
+      escalationThreshold: 3,
+      activeProvider: 'gemini',
+      providers: { gemini: { model: 'gemini-2.5-flash', apiKey: '' } },
+    });
+  });
+  it('repairs invalid values', () => {
+    const s = normalizeSettings({ mode: 'x', threshold: 999, escalationThreshold: 0, activeProvider: 'nope' });
+    expect([s.mode, s.threshold, s.escalationThreshold, s.activeProvider]).toEqual(['badge', 95, 2, 'gemini']);
+    expect(normalizeLists({ whitelist: ['@Bob', 'bob', 'not valid!', 3] }).whitelist).toEqual(['bob']);
+  });
+  it('normalizes handles', () => {
+    expect(normalizeHandle(' @Elon_Musk ')).toBe('elon_musk');
+    expect(normalizeHandle('way_too_long_handle')).toBeNull();
+  });
+  it.each([
+    [75, 75, 'ai'],
+    [74, 75, 'uncertain'],
+    [45, 75, 'uncertain'],
+    [44, 75, 'human'],
+    [35, 50, 'uncertain'],
+    [34, 50, 'human'],
+    [80, 95, 'uncertain'],
+  ])('score %i at threshold %i is %s', (score, threshold, v) => expect(effectiveVerdict(score, threshold)).toBe(v));
+});
