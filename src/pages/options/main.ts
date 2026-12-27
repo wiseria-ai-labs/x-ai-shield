@@ -1,0 +1,334 @@
+import { configProblem, originPattern } from '../../providers/config';
+import { PROVIDER_META, providerMeta } from '../../providers/meta';
+import { h } from '../../shared/dom';
+import { normalizeHandle } from '../../shared/handles';
+import { errorText, t, type StringKey } from '../../shared/i18n';
+import { send } from '../../shared/messages';
+import { ESCALATION } from '../../shared/settings';
+import type { AccountAction, Dashboard, DisplayMode, Lang, ProviderConfig, Settings } from '../../shared/types';
+import { field, segmented, thresholdSlider, toggle } from '../controls';
+
+const app = document.getElementById('app')!;
+let lang: Lang | undefined;
+let refresh: (d: Dashboard) => void = () => undefined;
+
+function show(d: Dashboard): void {
+  if (d.settings.reasonLang !== lang) {
+    lang = d.settings.reasonLang;
+    refresh = build(d, lang);
+  }
+  refresh(d);
+}
+
+async function patch(p: Partial<Settings>): Promise<void> {
+  show(await send({ type: 'page:settings', patch: p }));
+}
+
+function build(d: Dashboard, l: Lang): (d: Dashboard) => void {
+  document.documentElement.lang = l;
+  document.title = t(l, 'options.title');
+  const detection = detectionSection(d, l);
+  const lists = listsSection(l);
+  app.replaceChildren(
+    h('h1', {}, h('img', { src: '/icons/48.png', alt: '' }), t(l, 'options.title')),
+    providerSection(d.settings, l),
+    detection.el,
+    lists.el,
+  );
+  return (next) => {
+    detection.set(next);
+    lists.set(next);
+  };
+}
+
+function btn(label: string, onClick: () => void, className = 'btn'): HTMLButtonElement {
+  const el = h('button', { type: 'button', class: className }, label);
+  el.addEventListener('click', onClick);
+  return el;
+}
+
+function providerSection(settings: Settings, l: Lang): HTMLElement {
+  // Edits stay in this draft until saved; each provider keeps its own values.
+  const drafts: Record<string, ProviderConfig> = structuredClone(settings.providers);
+  let selected = settings.activeProvider;
+
+  const input = (id: string, type = 'text') =>
+    h('input', { id, type, class: 'text', autocomplete: 'off', spellcheck: 'false' });
+  const baseUrl = input('baseUrl', 'url');
+  const apiKey = input('apiKey', 'password');
+  const model = input('model');
+  apiKey.placeholder = t(l, 'provider.apiKeyPlaceholder');
+
+  const reveal = btn(t(l, 'provider.apiKeyShow'), () => setRevealed(apiKey.type === 'password'));
+  const setRevealed = (on: boolean) => {
+    apiKey.type = on ? 'text' : 'password';
+    reveal.textContent = t(l, on ? 'provider.apiKeyHide' : 'provider.apiKeyShow');
+  };
+
+  const status = h('span', { class: 'status', role: 'status' });
+  const report = (text: string, tone: '' | 'ok' | 'bad' = '') => {
+    status.textContent = text;
+    status.className = `status ${tone}`;
+  };
+
+  const load = () => {
+    const meta = providerMeta(selected)!;
+    const draft = drafts[selected]!;
+    baseUrl.value = draft.baseUrl;
+    baseUrl.placeholder = meta.baseUrlPlaceholder ? t(l, meta.baseUrlPlaceholder) : meta.defaultBaseUrl;
+    apiKey.value = draft.apiKey;
+    model.value = draft.model;
+    model.placeholder = meta.modelPlaceholder ? t(l, meta.modelPlaceholder) : meta.defaultModel;
+    setRevealed(false);
+    report('');
+  };
+  const read = (): ProviderConfig => {
+    const meta = providerMeta(selected)!;
+    const config = {
+      baseUrl: baseUrl.value.trim() || meta.defaultBaseUrl,
+      apiKey: apiKey.value.trim(),
+      model: model.value.trim() || meta.defaultModel,
+    };
+    drafts[selected] = config;
+    return config;
+  };
+
+  /**
+   * Host access is requested here because Chrome only shows the prompt while
+   * handling a click; nothing may be awaited before this call.
+   */
+  const requestAccess = (config: ProviderConfig): Promise<boolean> =>
+    chrome.permissions.request({ origins: [originPattern(config.baseUrl)] }).catch(() => false);
+
+  const save = btn(t(l, 'common.save'), () => void onSave(), 'btn primary');
+  const test = btn(t(l, 'provider.testConnection'), () => void onTest());
+
+  const onSave = async () => {
+    const config = read();
+    const problem = configProblem(selected, config);
+    if (problem === 'customUrlRequired') return report(errorText(l, problem), 'bad');
+    const granted = await requestAccess(config);
+    await patch({ activeProvider: selected, providers: { [selected]: config } });
+    if (!granted) report(errorText(l, 'permission'), 'bad');
+    else if (problem) report(errorText(l, problem), 'bad');
+    else report(t(l, 'common.saved'), 'ok');
+  };
+
+  const onTest = async () => {
+    const config = read();
+    const fail = (error: string) => report(t(l, 'provider.testFail', { error }), 'bad');
+    const problem = configProblem(selected, config);
+    if (problem) return fail(errorText(l, problem));
+    test.disabled = true;
+    report(t(l, 'provider.testing'));
+    try {
+      if (!(await requestAccess(config))) return fail(errorText(l, 'permission'));
+      const r = await send({ type: 'page:testProvider', providerId: selected, config });
+      if (r.ok) report(t(l, 'provider.testOk', { ms: r.latencyMs }), 'ok');
+      else fail([errorText(l, r.errorCode ?? 'network'), r.errorMessage].filter(Boolean).join(' · '));
+    } finally {
+      test.disabled = false;
+    }
+  };
+
+  const type = segmented(
+    t(l, 'provider.type'),
+    PROVIDER_META.map((m) => ({ value: m.id, label: t(l, m.label) })),
+    selected,
+    (id) => {
+      read();
+      selected = id;
+      load();
+    },
+  );
+  const labelled = (key: StringKey, forId: string, control: Node) =>
+    h('div', { class: 'field' }, h('label', { for: forId }, t(l, key)), control);
+
+  load();
+  return h(
+    'section',
+    { class: 'form' },
+    h('h2', {}, t(l, 'options.section.provider')),
+    type.el,
+    labelled('provider.baseUrl', 'baseUrl', baseUrl),
+    labelled('provider.apiKey', 'apiKey', h('div', { class: 'with-button' }, apiKey, reveal)),
+    labelled('provider.model', 'model', model),
+    h('div', { class: 'actions' }, save, test, status),
+  );
+}
+
+function detectionSection(d: Dashboard, l: Lang): { el: HTMLElement; set(d: Dashboard): void } {
+  const s = d.settings;
+  const mode = segmented<DisplayMode>(
+    t(l, 'popup.mode'),
+    (['badge', 'fold', 'hide'] as const).map((value) => ({ value, label: t(l, `mode.${value}`) })),
+    s.mode,
+    (v) => void patch({ mode: v }),
+  );
+  const threshold = thresholdSlider(t(l, 'popup.threshold'), s.threshold, (v) => void patch({ threshold: v }));
+  const reasonLang = segmented<Lang>(
+    t(l, 'options.reasonLang'),
+    [
+      { value: 'zh', label: t(l, 'lang.zh') },
+      { value: 'en', label: t(l, 'lang.en') },
+    ],
+    s.reasonLang,
+    (v) => void patch({ reasonLang: v }),
+  );
+  const escalation = toggle(
+    t(l, 'options.escalation'),
+    s.escalationEnabled,
+    (v) => void patch({ escalationEnabled: v }),
+  );
+  const count = h('input', {
+    type: 'number',
+    class: 'text count',
+    min: String(ESCALATION.min),
+    max: String(ESCALATION.max),
+    'aria-label': t(l, 'options.escalationCount'),
+  });
+  // The background clamps out-of-range input; the refresh then shows the stored value.
+  count.addEventListener('change', () => {
+    const n = count.valueAsNumber;
+    void patch(Number.isFinite(n) ? { escalationThreshold: n } : {}).then(() => count.blur());
+  });
+
+  const cacheCount = h('span', {});
+  const clear = btn(t(l, 'options.clearCache'), () => {
+    void send({ type: 'page:clearCache' }).then((next) => {
+      show(next);
+      cacheCount.textContent = t(l, 'options.cacheCleared');
+    });
+  });
+
+  return {
+    el: h(
+      'section',
+      {},
+      h('h2', {}, t(l, 'options.section.detection')),
+      field(t(l, 'popup.mode'), mode.el),
+      field(t(l, 'popup.threshold'), threshold.el),
+      field(t(l, 'options.reasonLang'), reasonLang.el),
+      field(t(l, 'options.escalation'), escalation.el),
+      field(t(l, 'options.escalationCount'), count),
+      field(t(l, 'options.cache'), h('div', { class: 'inline' }, cacheCount, clear)),
+    ),
+    set: (next) => {
+      mode.set(next.settings.mode);
+      threshold.set(next.settings.threshold);
+      reasonLang.set(next.settings.reasonLang);
+      escalation.set(next.settings.escalationEnabled);
+      count.value = String(next.settings.escalationThreshold);
+      count.disabled = !next.settings.escalationEnabled;
+      cacheCount.textContent = t(l, 'options.cacheCount', { count: next.cacheCount });
+    },
+  };
+}
+
+function listsSection(l: Lang): { el: HTMLElement; set(d: Dashboard): void } {
+  type Tab = 'whitelist' | 'blocklist' | 'escalated';
+  const TABS: Tab[] = ['whitelist', 'blocklist', 'escalated'];
+  let tab: Tab = 'whitelist';
+  let data: Dashboard | undefined;
+
+  const act = (action: AccountAction, handle: string) =>
+    void send({ type: 'page:account', action, handle }).then(show);
+
+  const handleInput = h('input', {
+    type: 'text',
+    class: 'text',
+    placeholder: t(l, 'lists.handlePlaceholder'),
+    'aria-label': t(l, 'lists.handlePlaceholder'),
+    autocomplete: 'off',
+    spellcheck: 'false',
+  });
+  const error = h('span', { class: 'status bad', role: 'alert' });
+  const setError = (key?: StringKey) => {
+    error.textContent = key ? t(l, key) : '';
+    error.hidden = !key;
+    handleInput.setAttribute('aria-invalid', String(!!key));
+  };
+  handleInput.addEventListener('input', () => setError());
+  const add = h(
+    'form',
+    { class: 'with-button' },
+    handleInput,
+    h('button', { type: 'submit', class: 'btn' }, t(l, 'common.add')),
+  );
+  add.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (tab === 'escalated' || !data) return;
+    const handle = normalizeHandle(handleInput.value);
+    if (!handle) return setError('lists.invalidHandle');
+    if (data.lists[tab].includes(handle)) return setError('lists.duplicateHandle');
+    handleInput.value = '';
+    act(tab === 'whitelist' ? 'whitelist' : 'block', handle);
+  });
+
+  const tabButtons = TABS.map((id) => {
+    const el = btn(t(l, `lists.tab.${id}`), () => select(id), '');
+    el.setAttribute('role', 'tab');
+    return el;
+  });
+  const select = (id: Tab) => {
+    tab = id;
+    setError();
+    render();
+  };
+
+  const body = h('div', {});
+  const row = (handle: string, note: string | null, actions: [StringKey, AccountAction][]) =>
+    h(
+      'li',
+      {},
+      h('span', { class: 'name' }, `@${handle}`, note ? h('small', {}, note) : null),
+      ...actions.map(([key, action]) => btn(t(l, key), () => act(action, handle), '')),
+    );
+
+  const render = () => {
+    tabButtons.forEach((b, i) => b.setAttribute('aria-selected', String(TABS[i] === tab)));
+    add.hidden = tab === 'escalated';
+    add.style.display = add.hidden ? 'none' : '';
+    if (!data) return;
+    const rows =
+      tab === 'escalated'
+        ? data.escalated.map((a) =>
+            row(a.handle, t(l, 'lists.escalatedHits', { count: a.hits }), [
+              ['lists.moveWhitelist', 'whitelist'],
+              ['lists.moveBlocklist', 'block'],
+              ['common.remove', 'resetEscalation'],
+            ]),
+          )
+        : data.lists[tab].map((handle) =>
+            row(handle, null, [['common.remove', tab === 'whitelist' ? 'unwhitelist' : 'unblock']]),
+          );
+    body.replaceChildren(
+      rows.length ? h('ul', { class: 'accounts' }, ...rows) : h('p', { class: 'empty' }, t(l, 'lists.empty')),
+    );
+  };
+  setError();
+  render();
+
+  return {
+    el: h(
+      'section',
+      {},
+      h('h2', {}, t(l, 'options.section.lists')),
+      h('div', { class: 'tabs', role: 'tablist' }, ...tabButtons),
+      h('div', { class: 'panel', role: 'tabpanel' }, add, error, body),
+    ),
+    set: (next) => {
+      data = next;
+      render();
+    },
+  };
+}
+
+async function reload(): Promise<void> {
+  show(await send({ type: 'page:dashboard' }));
+}
+
+chrome.storage.local.onChanged.addListener((changes) => {
+  if (['settings', 'lists', 'accountStats'].some((k) => k in changes)) void reload();
+});
+void reload();

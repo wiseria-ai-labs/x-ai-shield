@@ -1,0 +1,171 @@
+:root {
+  --bg: #f4f6f8;
+  --surface: #ffffff;
+  --ink: #17212b;
+  --muted: #5b6875;
+  --line: #dbe1e7;
+  --fill: #e9edf1;
+  --selected: #ffffff;
+  --ai: #c62a45;
+  --warn-ink: #7a4300;
+  --warn-bg: #fdeed3;
+  --ok: #17724a;
+  --focus: #2f7fd6;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10161c;
+    --surface: #18212a;
+    --ink: #e8edf2;
+    --muted: #97a5b2;
+    --line: #2b3742;
+    --fill: #25303b;
+    --selected: #43525f;
+    --ai: #ff8494;
+    --warn-ink: #ffcc7d;
+    --warn-bg: #3a2b12;
+    --ok: #6ed3a3;
+    --focus: #6cb0f5;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/20px system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 32px;
+}
+
+.field > :first-child {
+  flex: none;
+}
+
+/* Switch */
+.switch {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  border-radius: 10px;
+  background: var(--muted);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.switch::after {
+  content: '';
+  position: absolute;
+  inset: 3px auto auto 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--surface);
+  transition: transform 0.15s;
+}
+
+.switch:checked {
+  background: var(--ink);
+}
+
+.switch:checked::after {
+  transform: translateX(16px);
+}
+
+/* Segmented control */
+.segmented {
+  display: flex;
+  margin: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--fill);
+}
+
+.segmented label {
+  flex: 1;
+  position: relative;
+  padding: 4px 12px;
+  border-radius: 6px;
+  color: var(--muted);
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.segmented input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.segmented label:has(:checked) {
+  background: var(--selected);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.14);
+}
+
+.segmented label:has(:focus-visible) {
+  outline: 2px solid var(--focus);
+}
+
+/* Threshold */
+.range {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  justify-content: flex-end;
+}
+
+.range input {
+  flex: 1;
+  min-width: 0;
+  max-width: 220px;
+  accent-color: var(--ink);
+}
+
+.range output {
+  width: 2ch;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

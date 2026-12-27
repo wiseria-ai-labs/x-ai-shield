@@ -1,0 +1,27 @@
+/* Visibility only; everything we draw lives in shadow roots. */
+[data-xas-view="hidden"] {
+  display: none !important;
+}
+
+article[data-xas-view="folded"] > :not([data-xas-host="bar"]) {
+  display: none !important;
+}
+
+[data-xas-host="chip"] {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 6px;
+}
+
+[data-xas-host="bar"] {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
+
+[data-xas-host="shield"] {
+  display: block;
+  flex: none;
+}

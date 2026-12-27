@@ -1,0 +1,510 @@
+import { providerMeta } from '../providers/meta';
+import { errorText, reasonText, signalLabel, t, type StringKey } from '../shared/i18n';
+import type { ContentMessage, Responses, TabPush } from '../shared/messages';
+import type { AccountAction, ContentView, ScanItem, ScanRequest } from '../shared/types';
+import { ARTICLE, extractPost, identify, ownTextNode, readText, type PageContext } from './extract';
+import { Popover, showToast, type PopoverAction, type PopoverModel } from './popover';
+import { currentRecord, newState, present, recordChip, type PostState } from './state';
+import { syncTheme } from './theme';
+import { chipRow, createHost, foldBar, shieldButton, type Host } from './ui';
+
+/** A post must stay near the viewport this long, so flinging past costs nothing. */
+const DWELL_MS = 150;
+const TICK_MS = 1000;
+const RETRY_MS = 30_000;
+/** Longer than the worst case of queueing plus every retry. */
+const PENDING_LIMIT_MS = 90_000;
+const MAX_ATTEMPTS = 3;
+const MAX_STATES = 1500;
+
+export interface Transport {
+  send<M extends ContentMessage>(message: M): Promise<Responses[M['type']] | null>;
+}
+
+/** Link between one rendered <article> and the post it currently shows. */
+interface Binding {
+  article: HTMLElement;
+  postId: string;
+  state: PostState;
+  visible: boolean;
+  /** Diagnosis was already known when the node appeared: count it as a cache hit once seen. */
+  revisit: boolean;
+  chip?: Host;
+  bar?: Host;
+  shield?: Host;
+  hiddenEl?: Element;
+}
+
+const LOCAL_SOURCES: Record<string, StringKey> = {
+  native_label: 'popover.source.nativeLabel',
+  heuristic: 'popover.source.heuristic',
+  repeat_offender: 'popover.source.repeatOffender',
+  blocklist: 'popover.source.blocklist',
+};
+
+export class Controller {
+  private view: ContentView | undefined;
+  private active = false;
+  private states = new Map<string, PostState>();
+  private readonly bindings = new Map<HTMLElement, Binding>();
+  private popover: Popover | undefined;
+  private root: Element | undefined;
+  private frame = 0;
+  private scanTimer: ReturnType<typeof setTimeout> | undefined;
+  private tickTimer: ReturnType<typeof setInterval> | undefined;
+  private path = '';
+  private page: PageContext = {};
+
+  private readonly mutations = new MutationObserver(() => this.schedule());
+  private readonly viewport = new IntersectionObserver((entries) => this.onIntersect(entries), {
+    rootMargin: '200px 0px',
+  });
+
+  constructor(private readonly transport: Transport) {}
+
+  onPush(message: TabPush): void {
+    switch (message.type) {
+      case 'push:view':
+        this.setView(message.view);
+        break;
+      case 'push:results':
+        this.applyItems(message.items);
+        break;
+      case 'push:accountReset':
+        for (const state of this.states.values()) {
+          if (state.handle !== message.handle) continue;
+          state.counted = false;
+          if (state.record?.source === 'repeat_offender') state.record = undefined;
+        }
+        this.renderAll();
+        this.scheduleScan();
+        break;
+      case 'push:cacheCleared':
+        // Cards on screen keep their badge; anything rendered from now on is diagnosed afresh.
+        this.states = new Map([...this.states].filter(([, s]) => s.pendingSince));
+        break;
+    }
+  }
+
+  setView(view: ContentView): void {
+    this.view = view;
+    for (const state of this.states.values()) {
+      state.retryAt = 0;
+      state.attempts = 0;
+    }
+    if (view.enabled && !this.active) this.activate();
+    else if (!view.enabled && this.active) this.deactivate();
+    else if (this.active) {
+      this.renderAll();
+      this.scheduleScan();
+    }
+  }
+
+  deactivate(): void {
+    this.active = false;
+    this.mutations.disconnect();
+    clearInterval(this.tickTimer);
+    clearTimeout(this.scanTimer);
+    this.scanTimer = undefined;
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    this.root = undefined;
+    this.popover?.destroy();
+    this.popover = undefined;
+    for (const b of [...this.bindings.values()]) this.unbind(b);
+    document.documentElement.removeAttribute('data-xas-theme');
+  }
+
+  private activate(): void {
+    this.active = true;
+    this.popover = new Popover();
+    this.tickTimer = setInterval(() => this.tick(), TICK_MS);
+    this.tick();
+    this.sync();
+  }
+
+  /** Slow housekeeping for things X gives no event for. */
+  private tick(): void {
+    syncTheme();
+    const root = document.querySelector('main') ?? document.body;
+    if (root !== this.root || !root.isConnected) {
+      this.root = root;
+      this.mutations.disconnect();
+      this.mutations.observe(root, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['href'],
+      });
+      this.schedule();
+    }
+    const limit = Date.now() - PENDING_LIMIT_MS;
+    for (const [postId, state] of this.states) {
+      if (state.pendingSince && state.pendingSince < limit) {
+        this.applyItems([{ postId, status: 'error', code: 'timeout' }]);
+      }
+    }
+    this.scheduleScan();
+  }
+
+  // Binding cards to posts
+
+  private schedule(): void {
+    this.frame ||= requestAnimationFrame(() => {
+      this.frame = 0;
+      this.sync();
+    });
+  }
+
+  /** Reconcile bindings with the DOM. X recycles nodes, so identity is re-read every time. */
+  private sync(): void {
+    if (!this.active) return;
+    this.updatePage();
+    const articles = document.querySelectorAll<HTMLElement>(ARTICLE);
+    const seen = new Set<HTMLElement>(articles);
+    for (const b of [...this.bindings.values()]) if (!seen.has(b.article)) this.unbind(b);
+    for (const article of articles) {
+      const identity = identify(article);
+      const bound = this.bindings.get(article);
+      if (bound && bound.postId === identity?.postId) {
+        this.render(bound);
+        continue;
+      }
+      if (bound) this.unbind(bound);
+      if (identity) this.bind(article, identity.postId, identity.handle);
+    }
+  }
+
+  private updatePage(): void {
+    if (location.pathname !== this.path) {
+      this.path = location.pathname;
+      this.page = { focalId: /\/status\/(\d+)/.exec(this.path)?.[1] };
+      this.popover?.close();
+    }
+    if (this.page.focalId && !this.page.focalText) {
+      const focal = document.querySelector(`article[data-xas-post-id="${this.page.focalId}"]`);
+      if (focal) this.page.focalText = readText(ownTextNode(focal));
+    }
+  }
+
+  private bind(article: HTMLElement, postId: string, handle: string): void {
+    let state = this.states.get(postId);
+    if (!state) {
+      state = newState(handle);
+      this.states.set(postId, state);
+      this.pruneStates();
+    }
+    const b: Binding = { article, postId, state, visible: false, revisit: !!state.record };
+    this.bindings.set(article, b);
+    article.setAttribute('data-xas-post-id', postId);
+    this.viewport.observe(article);
+    this.render(b);
+  }
+
+  private unbind(b: Binding): void {
+    this.viewport.unobserve(b.article);
+    if (this.popover?.postId === b.postId) this.popover.close();
+    b.chip?.el.remove();
+    b.bar?.el.remove();
+    b.shield?.el.remove();
+    b.hiddenEl?.removeAttribute('data-xas-view');
+    b.article.removeAttribute('data-xas-view');
+    b.article.removeAttribute('data-xas-post-id');
+    this.bindings.delete(b.article);
+  }
+
+  private pruneStates(): void {
+    if (this.states.size <= MAX_STATES) return;
+    const bound = new Set([...this.bindings.values()].map((b) => b.postId));
+    for (const id of this.states.keys()) {
+      if (this.states.size <= MAX_STATES * 0.8) break;
+      if (!bound.has(id)) this.states.delete(id);
+    }
+  }
+
+  // Scanning
+
+  private onIntersect(entries: IntersectionObserverEntry[]): void {
+    for (const entry of entries) {
+      const b = this.bindings.get(entry.target as HTMLElement);
+      if (b) b.visible = entry.isIntersecting;
+    }
+    this.scheduleScan();
+  }
+
+  private scheduleScan(): void {
+    if (!this.active) return;
+    this.scanTimer ??= setTimeout(() => {
+      this.scanTimer = undefined;
+      this.scanVisible();
+    }, DWELL_MS);
+  }
+
+  private wantsScan(b: Binding, view: ContentView): boolean {
+    const { state } = b;
+    if (!b.visible || state.pendingSince || view.whitelist.includes(state.handle)) return false;
+    if (Date.now() < state.retryAt || state.attempts >= MAX_ATTEMPTS) return false;
+    if (view.blocklist.includes(state.handle)) return !state.counted;
+    return view.autoScan && !state.record && !state.skipped;
+  }
+
+  private scanVisible(): void {
+    const { view } = this;
+    if (!this.active || !view || document.hidden) return;
+    const requests = new Map<string, ScanRequest>();
+    const revisited: string[] = [];
+    for (const b of this.bindings.values()) {
+      if (b.visible && b.revisit && !view.whitelist.includes(b.state.handle)) {
+        b.revisit = false;
+        revisited.push(b.postId);
+      }
+      if (requests.has(b.postId) || !this.wantsScan(b, view)) continue;
+      const extracted = extractPost(b.article, this.page);
+      if (extracted?.post.postId === b.postId) requests.set(b.postId, extracted);
+    }
+    if (revisited.length) void this.transport.send({ type: 'content:touch', postIds: revisited });
+    if (requests.size) void this.request([...requests.values()], false);
+  }
+
+  private async request(requests: ScanRequest[], manual: boolean): Promise<void> {
+    const states = requests.map((r) => this.states.get(r.post.postId));
+    for (const state of states) {
+      if (!state) continue;
+      state.pendingSince = Date.now();
+      state.queued = false;
+      state.error = undefined;
+      state.manual = manual;
+      if (!manual) state.attempts++;
+    }
+    const items = await this.transport.send({ type: 'content:scan', requests });
+    this.applyItems(
+      items ?? requests.map((r): ScanItem => ({ postId: r.post.postId, status: 'error', code: 'network' })),
+    );
+  }
+
+  private applyItems(items: ScanItem[]): void {
+    const changed = new Set<string>();
+    for (const item of items) {
+      const state = this.states.get(item.postId);
+      if (!state) continue;
+      changed.add(item.postId);
+      if (item.status === 'pending') {
+        // Ignored when the result has already overtaken this acknowledgement.
+        if (state.pendingSince) state.queued = true;
+        continue;
+      }
+      state.pendingSince = undefined;
+      state.queued = false;
+      if (item.status === 'result') {
+        state.error = undefined;
+        state.skipped = false;
+        if (item.record.source === 'blocklist') state.counted = true;
+        else state.record = item.record;
+      } else if (item.status === 'skipped') {
+        state.skipped = true;
+      } else if (item.status === 'error') {
+        state.error = item.code;
+        state.retryAt = Date.now() + RETRY_MS;
+        // The earlier verdict stays on the card, so report a failed re-diagnosis separately.
+        if (state.manual && state.record && this.view) showToast(errorText(this.view.lang, item.code));
+      }
+    }
+    for (const b of this.bindings.values()) if (changed.has(b.postId)) this.render(b);
+  }
+
+  // User actions
+
+  private diagnose(b: Binding, force: boolean): void {
+    const extracted = extractPost(b.article, this.page);
+    if (!extracted || extracted.post.postId !== b.postId) return;
+    this.states.set(b.postId, b.state);
+    void this.request([{ ...extracted, manual: true, force }], true);
+    this.renderPost(b.postId);
+  }
+
+  private onShield(b: Binding): void {
+    const view = this.view!;
+    if (view.whitelist.includes(b.state.handle) || currentRecord(b.state, view)) this.togglePopover(b, b.shield!);
+    else this.diagnose(b, false);
+  }
+
+  private onChip(b: Binding, host: Host): void {
+    if (currentRecord(b.state, this.view!)) this.togglePopover(b, host);
+    else if (b.state.error === 'noApiKey') void this.transport.send({ type: 'content:openOptions' });
+    else if (b.state.error) this.diagnose(b, false);
+  }
+
+  private async changeAccount(action: AccountAction, handle: string, toast?: StringKey): Promise<void> {
+    this.popover?.close();
+    // The background answers with a push:view that re-renders every tab.
+    await this.transport.send({ type: 'content:account', action, handle });
+    if (toast && this.view) showToast(t(this.view.lang, toast));
+  }
+
+  private togglePopover(b: Binding, host: Host): void {
+    if (this.popover!.postId === b.postId) this.popover!.close();
+    else this.popover!.open(b.postId, host.el, this.popoverModel(b));
+  }
+
+  private popoverModel(b: Binding): PopoverModel {
+    const view = this.view!;
+    const { lang } = view;
+    const { handle } = b.state;
+    const action = (id: AccountAction, label: StringKey, toast?: StringKey): PopoverAction => ({
+      id,
+      label: t(lang, label),
+      run: () => void this.changeAccount(id, handle, toast),
+    });
+    const record = currentRecord(b.state, view);
+    if (!record) {
+      return {
+        tone: 'human',
+        title: t(lang, 'lists.tab.whitelist'),
+        source: `@${handle}`,
+        signals: [],
+        actions: [action('unwhitelist', 'popover.action.unwhitelistAccount')],
+      };
+    }
+
+    const { tone, label } = recordChip(record, view);
+    const sourceKey = LOCAL_SOURCES[record.source] ?? providerMeta(record.source)?.sourceLabel;
+    const source = [sourceKey ? t(lang, sourceKey) : record.source, record.cached && t(lang, 'popover.source.cache')];
+    const blocked = record.source === 'blocklist';
+    const pending = !!b.state.pendingSince;
+    const actions: PopoverAction[] = [];
+    // The blocklist always wins, so re-diagnosing a blocked account would change nothing.
+    if (!blocked) {
+      actions.push({
+        id: 'rediagnose',
+        label: t(lang, pending ? 'badge.scanning' : 'popover.action.rediagnose'),
+        disabled: pending,
+        run: () => this.diagnose(b, true),
+      });
+    }
+    if (handle) {
+      actions.push(
+        blocked
+          ? action('unblock', 'popover.action.unblockAccount')
+          : action('block', 'popover.action.blockAccount', 'popover.toast.blocked'),
+        action('whitelist', 'popover.action.whitelistAccount', 'popover.toast.whitelisted'),
+      );
+    }
+    return {
+      tone,
+      title: label,
+      source: source.filter(Boolean).join(' · '),
+      reason: reasonText(lang, record),
+      signals: record.signals.map((s) => signalLabel(lang, s)),
+      actions,
+    };
+  }
+
+  // Rendering
+
+  private renderAll(): void {
+    for (const b of this.bindings.values()) this.render(b);
+  }
+
+  private renderPost(postId: string): void {
+    for (const b of this.bindings.values()) if (b.postId === postId) this.render(b);
+  }
+
+  /** Idempotent: brings the card in line with state, and re-attaches anything X re-rendered away. */
+  private render(b: Binding): void {
+    const { view } = this;
+    if (!view) return;
+    const { article, state } = b;
+    const p = present(state, view, b.postId === this.page.focalId);
+
+    const hiddenEl = p.hidden
+      ? (article.closest('[data-testid="cellInnerDiv"]')?.firstElementChild ?? article)
+      : undefined;
+    if (b.hiddenEl && b.hiddenEl !== hiddenEl) b.hiddenEl.removeAttribute('data-xas-view');
+    b.hiddenEl = hiddenEl;
+    if (hiddenEl) setAttr(hiddenEl, 'data-xas-view', 'hidden');
+    if (p.fold) setAttr(article, 'data-xas-view', 'folded');
+    else if (hiddenEl !== article) article.removeAttribute('data-xas-view');
+
+    this.renderShield(b, view);
+
+    if (p.fold) {
+      const fold = p.fold;
+      const host = (b.bar ??= createHost('bar'));
+      const blocked = view.blocklist.includes(state.handle);
+      const labels = {
+        expand: t(view.lang, 'fold.expand'),
+        block: blocked || !state.handle ? undefined : t(view.lang, 'fold.blockAccount'),
+      };
+      host.render(JSON.stringify([fold, labels]), () =>
+        foldBar(fold, state.handle, labels, {
+          open: () => this.onChip(b, host),
+          expand: () => this.setExpanded(b, true),
+          block: () => void this.changeAccount('block', state.handle, 'popover.toast.blocked'),
+        }),
+      );
+      if (host.el.parentElement !== article) {
+        // Align with X's 16px gutter whether X pads the card itself or its hidden contents.
+        const own = parseFloat(getComputedStyle(article).paddingLeft) || 0;
+        host.el.style.paddingInline = `${Math.max(0, 16 - own)}px`;
+        article.append(host.el);
+      }
+    } else {
+      b.bar?.el.remove();
+      b.bar = undefined;
+    }
+
+    if (p.chip) {
+      const model = p.chip;
+      const host = (b.chip ??= createHost('chip'));
+      host.render(JSON.stringify(model), () =>
+        chipRow(model, { open: () => this.onChip(b, host), collapse: () => this.setExpanded(b, false) }),
+      );
+      placeChip(article, host.el);
+    } else {
+      b.chip?.el.remove();
+      b.chip = undefined;
+    }
+
+    if (this.popover?.postId === b.postId) {
+      if (p.hidden) this.popover.close();
+      else this.popover.update(this.popoverModel(b));
+    }
+  }
+
+  private renderShield(b: Binding, view: ContentView): void {
+    const label = t(view.lang, 'badge.manualTrigger');
+    const host = (b.shield ??= createHost('shield'));
+    host.render(label, () => shieldButton(label, () => this.onShield(b)));
+    if (b.article.contains(host.el)) return;
+    const caret = b.article.querySelector('[data-testid="caret"]');
+    if (caret) caret.before(host.el);
+    else b.article.querySelector('[data-testid="User-Name"]')?.after(host.el);
+  }
+
+  private setExpanded(b: Binding, expanded: boolean): void {
+    b.state.expanded = expanded;
+    this.popover?.close();
+    this.renderPost(b.postId);
+  }
+}
+
+function setAttr(el: Element, name: string, value: string): void {
+  if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+}
+
+/** Directly below the text, so a late verdict never moves the line being read. */
+function placeChip(article: HTMLElement, chip: HTMLElement): void {
+  const text = ownTextNode(article);
+  if (text) {
+    const more = text.parentElement?.querySelector(':scope > [data-testid="tweet-text-show-more-link"]');
+    const anchor = more ?? text;
+    if (anchor.nextSibling !== chip) anchor.after(chip);
+    return;
+  }
+  const groups = article.querySelectorAll('[role="group"]');
+  const actions = groups[groups.length - 1];
+  if (actions) {
+    if (actions.previousSibling !== chip) actions.before(chip);
+  } else if (chip.parentElement !== article) article.append(chip);
+}

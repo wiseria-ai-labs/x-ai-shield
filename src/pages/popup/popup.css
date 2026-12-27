@@ -1,0 +1,116 @@
+body {
+  width: 320px;
+  background: var(--surface);
+}
+
+main {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px 10px;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+header img {
+  width: 22px;
+  height: 22px;
+}
+
+h1 {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.problem {
+  display: flex;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-weight: 550;
+}
+
+.problem[hidden] {
+  display: none;
+}
+
+.controls {
+  display: grid;
+  gap: 6px;
+}
+
+.controls .segmented {
+  margin: 2px 0;
+}
+
+body.off .controls,
+body.off .stats {
+  opacity: 0.5;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  margin: 0;
+  padding: 10px 0;
+  border-block: 1px solid var(--line);
+}
+
+.stats div {
+  display: flex;
+  flex-direction: column-reverse;
+}
+
+.stats dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.stats dd {
+  margin: 0;
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.stats .flagged dd {
+  color: var(--ai);
+}
+
+footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+footer span {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+footer button {
+  flex: none;
+  margin-right: -8px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  font-weight: 550;
+}
+
+footer button:hover {
+  background: var(--fill);
+}
