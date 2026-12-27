@@ -11,6 +11,8 @@ import { field, segmented, thresholdSlider, toggle } from '../controls';
 const app = document.getElementById('app')!;
 let lang: Lang | undefined;
 let refresh: (d: Dashboard) => void = () => undefined;
+/** Unsaved provider edits; outside build() so that changing the language keeps them. */
+let form: { selected: string; drafts: Record<string, ProviderConfig> } | undefined;
 
 function show(d: Dashboard): void {
   if (d.settings.reasonLang !== lang) {
@@ -48,9 +50,8 @@ function btn(label: string, onClick: () => void, className = 'btn'): HTMLButtonE
 }
 
 function providerSection(settings: Settings, l: Lang): HTMLElement {
-  // Edits stay in this draft until saved; each provider keeps its own values.
-  const drafts: Record<string, ProviderConfig> = structuredClone(settings.providers);
-  let selected = settings.activeProvider;
+  // Edits stay in these drafts until saved; each provider keeps its own values.
+  const edit = (form ??= { selected: settings.activeProvider, drafts: structuredClone(settings.providers) });
 
   const input = (id: string, type = 'text') =>
     h('input', { id, type, class: 'text', autocomplete: 'off', spellcheck: 'false' });
@@ -72,8 +73,8 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
   };
 
   const load = () => {
-    const meta = providerMeta(selected)!;
-    const draft = drafts[selected]!;
+    const meta = providerMeta(edit.selected)!;
+    const draft = edit.drafts[edit.selected]!;
     baseUrl.value = draft.baseUrl;
     baseUrl.placeholder = meta.baseUrlPlaceholder ? t(l, meta.baseUrlPlaceholder) : meta.defaultBaseUrl;
     apiKey.value = draft.apiKey;
@@ -82,15 +83,18 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     setRevealed(false);
     report('');
   };
+  for (const el of [baseUrl, apiKey, model]) {
+    el.addEventListener('input', () => {
+      edit.drafts[edit.selected] = { baseUrl: baseUrl.value, apiKey: apiKey.value, model: model.value };
+    });
+  }
   const read = (): ProviderConfig => {
-    const meta = providerMeta(selected)!;
-    const config = {
+    const meta = providerMeta(edit.selected)!;
+    return {
       baseUrl: baseUrl.value.trim() || meta.defaultBaseUrl,
       apiKey: apiKey.value.trim(),
       model: model.value.trim() || meta.defaultModel,
     };
-    drafts[selected] = config;
-    return config;
   };
 
   /**
@@ -104,17 +108,19 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
   const test = btn(t(l, 'provider.testConnection'), () => void onTest());
 
   const onSave = async () => {
+    const { selected } = edit;
     const config = read();
     const problem = configProblem(selected, config);
     if (problem === 'customUrlRequired') return report(errorText(l, problem), 'bad');
-    const granted = await requestAccess(config);
+    // Without host access every request would fail, so keep whatever works now.
+    if (!(await requestAccess(config))) return report(errorText(l, 'permission'), 'bad');
     await patch({ activeProvider: selected, providers: { [selected]: config } });
-    if (!granted) report(errorText(l, 'permission'), 'bad');
-    else if (problem) report(errorText(l, problem), 'bad');
+    if (problem) report(errorText(l, problem), 'bad');
     else report(t(l, 'common.saved'), 'ok');
   };
 
   const onTest = async () => {
+    const { selected } = edit;
     const config = read();
     const fail = (error: string) => report(t(l, 'provider.testFail', { error }), 'bad');
     const problem = configProblem(selected, config);
@@ -134,10 +140,9 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
   const type = segmented(
     t(l, 'provider.type'),
     PROVIDER_META.map((m) => ({ value: m.id, label: t(l, m.label) })),
-    selected,
+    edit.selected,
     (id) => {
-      read();
-      selected = id;
+      edit.selected = id;
       load();
     },
   );
