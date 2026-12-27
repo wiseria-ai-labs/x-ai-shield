@@ -2,7 +2,7 @@ import { providerMeta } from '../providers/meta';
 import { errorText, reasonText, signalLabel, t, type StringKey } from '../shared/i18n';
 import type { ContentMessage, Responses, TabPush } from '../shared/messages';
 import type { AccountAction, ContentView, ScanItem, ScanRequest } from '../shared/types';
-import { ARTICLE, extractPost, identify, ownTextNode, readText, type PageContext } from './extract';
+import { ARTICLE, extractPost, identify, noteSections, ownTextNode, readText, type PageContext } from './extract';
 import { Popover, showToast, type PopoverAction, type PopoverModel } from './popover';
 import { currentRecord, newState, present, recordChip, type PostState } from './state';
 import { syncTheme } from './theme';
@@ -24,6 +24,8 @@ export interface Transport {
 /** Link between one rendered <article> and the post it currently shows. */
 interface Binding {
   article: HTMLElement;
+  /** Observed instead of the card, which has no box once we hide it. */
+  cell: Element;
   postId: string;
   state: PostState;
   visible: boolean;
@@ -48,7 +50,7 @@ export class Controller {
   private states = new Map<string, PostState>();
   private readonly bindings = new Map<HTMLElement, Binding>();
   private popover: Popover | undefined;
-  private root: Element | undefined;
+  private roots: Element[] = [];
   private frame = 0;
   private scanTimer: ReturnType<typeof setTimeout> | undefined;
   private tickTimer: ReturnType<typeof setInterval> | undefined;
@@ -72,7 +74,7 @@ export class Controller {
         break;
       case 'push:accountReset':
         for (const state of this.states.values()) {
-          if (state.handle !== message.handle) continue;
+          if (message.handle !== undefined && state.handle !== message.handle) continue;
           state.counted = false;
           if (state.record?.source === 'repeat_offender') state.record = undefined;
         }
@@ -81,7 +83,10 @@ export class Controller {
         break;
       case 'push:cacheCleared':
         // Cards on screen keep their badge; anything rendered from now on is diagnosed afresh.
-        this.states = new Map([...this.states].filter(([, s]) => s.pendingSince));
+        for (const [postId, state] of this.states) {
+          if (this.isBound(postId)) state.stale = !!state.record;
+          else if (!state.pendingSince) this.states.delete(postId);
+        }
         break;
     }
   }
@@ -108,7 +113,7 @@ export class Controller {
     this.scanTimer = undefined;
     cancelAnimationFrame(this.frame);
     this.frame = 0;
-    this.root = undefined;
+    this.roots = [];
     this.popover?.destroy();
     this.popover = undefined;
     for (const b of [...this.bindings.values()]) this.unbind(b);
@@ -126,23 +131,29 @@ export class Controller {
   /** Slow housekeeping for things X gives no event for. */
   private tick(): void {
     syncTheme();
-    const root = document.querySelector('main') ?? document.body;
-    if (root !== this.root || !root.isConnected) {
-      this.root = root;
+    // X renders dialogs, such as the photo viewer with its replies, outside <main>.
+    const roots = [document.querySelector('main') ?? document.body, document.getElementById('layers')].filter(
+      (el) => el !== null,
+    );
+    if (roots.length !== this.roots.length || roots.some((el, i) => el !== this.roots[i])) {
+      this.roots = roots;
       this.mutations.disconnect();
-      this.mutations.observe(root, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['href'],
-      });
-      this.schedule();
+      for (const root of roots) {
+        this.mutations.observe(root, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['href'],
+        });
+      }
     }
+    // Catches posts in any other place.
+    this.schedule();
     const limit = Date.now() - PENDING_LIMIT_MS;
     for (const [postId, state] of this.states) {
       if (state.pendingSince && state.pendingSince < limit) {
-        this.applyItems([{ postId, status: 'error', code: 'timeout' }]);
+        this.applyItems([{ postId, status: 'error', code: 'timeout', attempted: true }]);
       }
     }
     this.scheduleScan();
@@ -174,12 +185,16 @@ export class Controller {
       if (bound) this.unbind(bound);
       if (identity) this.bind(article, identity.postId, identity.handle);
     }
+    noteSections(this.page);
   }
 
   private updatePage(): void {
     if (location.pathname !== this.path) {
       this.path = location.pathname;
-      this.page = { focalId: /\/status\/(\d+)/.exec(this.path)?.[1] };
+      this.page = {
+        focalId: /\/status\/(\d+)/.exec(this.path)?.[1],
+        overlay: /\/status\/\d+\/(?:photo|video)\//.test(this.path),
+      };
       this.popover?.close();
     }
     if (this.page.focalId && !this.page.focalText) {
@@ -190,20 +205,21 @@ export class Controller {
 
   private bind(article: HTMLElement, postId: string, handle: string): void {
     let state = this.states.get(postId);
-    if (!state) {
+    if (!state || (state.stale && !this.isBound(postId))) {
       state = newState(handle);
       this.states.set(postId, state);
       this.pruneStates();
     }
-    const b: Binding = { article, postId, state, visible: false, revisit: !!state.record };
+    const cell = article.closest('[data-testid="cellInnerDiv"]') ?? article;
+    const b: Binding = { article, cell, postId, state, visible: false, revisit: !!state.record };
     this.bindings.set(article, b);
     article.setAttribute('data-xas-post-id', postId);
-    this.viewport.observe(article);
+    this.viewport.observe(cell);
     this.render(b);
   }
 
   private unbind(b: Binding): void {
-    this.viewport.unobserve(b.article);
+    this.viewport.unobserve(b.cell);
     if (this.popover?.postId === b.postId) this.popover.close();
     b.chip?.el.remove();
     b.bar?.el.remove();
@@ -212,6 +228,11 @@ export class Controller {
     b.article.removeAttribute('data-xas-view');
     b.article.removeAttribute('data-xas-post-id');
     this.bindings.delete(b.article);
+  }
+
+  private isBound(postId: string): boolean {
+    for (const b of this.bindings.values()) if (b.postId === postId) return true;
+    return false;
   }
 
   private pruneStates(): void {
@@ -227,8 +248,7 @@ export class Controller {
 
   private onIntersect(entries: IntersectionObserverEntry[]): void {
     for (const entry of entries) {
-      const b = this.bindings.get(entry.target as HTMLElement);
-      if (b) b.visible = entry.isIntersecting;
+      for (const b of this.bindings.values()) if (b.cell === entry.target) b.visible = entry.isIntersecting;
     }
     this.scheduleScan();
   }
@@ -241,9 +261,14 @@ export class Controller {
     }, DWELL_MS);
   }
 
+  /** A hidden card without a surrounding cell can never intersect, so take it as seen. */
+  private isSeen(b: Binding): boolean {
+    return b.visible || b.hiddenEl === b.cell;
+  }
+
   private wantsScan(b: Binding, view: ContentView): boolean {
     const { state } = b;
-    if (!b.visible || state.pendingSince || view.whitelist.includes(state.handle)) return false;
+    if (!this.isSeen(b) || state.pendingSince || view.whitelist.includes(state.handle)) return false;
     if (Date.now() < state.retryAt || state.attempts >= MAX_ATTEMPTS) return false;
     if (view.blocklist.includes(state.handle)) return !state.counted;
     return view.autoScan && !state.record && !state.skipped;
@@ -255,7 +280,7 @@ export class Controller {
     const requests = new Map<string, ScanRequest>();
     const revisited: string[] = [];
     for (const b of this.bindings.values()) {
-      if (b.visible && b.revisit && !view.whitelist.includes(b.state.handle)) {
+      if (this.isSeen(b) && b.revisit && !view.whitelist.includes(b.state.handle)) {
         b.revisit = false;
         revisited.push(b.postId);
       }
@@ -275,11 +300,11 @@ export class Controller {
       state.queued = false;
       state.error = undefined;
       state.manual = manual;
-      if (!manual) state.attempts++;
     }
     const items = await this.transport.send({ type: 'content:scan', requests });
     this.applyItems(
-      items ?? requests.map((r): ScanItem => ({ postId: r.post.postId, status: 'error', code: 'network' })),
+      items ??
+        requests.map((r): ScanItem => ({ postId: r.post.postId, status: 'error', code: 'network', attempted: true })),
     );
   }
 
@@ -300,12 +325,17 @@ export class Controller {
         state.error = undefined;
         state.skipped = false;
         if (item.record.source === 'blocklist') state.counted = true;
-        else state.record = item.record;
+        else {
+          state.record = item.record;
+          state.stale = false;
+        }
       } else if (item.status === 'skipped') {
         state.skipped = true;
       } else if (item.status === 'error') {
         state.error = item.code;
         state.retryAt = Date.now() + RETRY_MS;
+        // Replies like "cooling down" cost nothing, so they do not use up the post's chances.
+        if (item.attempted && !state.manual) state.attempts++;
         // The earlier verdict stays on the card, so report a failed re-diagnosis separately.
         if (state.manual && state.record && this.view) showToast(errorText(this.view.lang, item.code));
       }
@@ -318,7 +348,6 @@ export class Controller {
   private diagnose(b: Binding, force: boolean): void {
     const extracted = extractPost(b.article, this.page);
     if (!extracted || extracted.post.postId !== b.postId) return;
-    this.states.set(b.postId, b.state);
     void this.request([{ ...extracted, manual: true, force }], true);
     this.renderPost(b.postId);
   }

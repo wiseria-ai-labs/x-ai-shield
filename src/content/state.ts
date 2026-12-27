@@ -17,7 +17,10 @@ export interface PostState {
   skipped: boolean;
   /** No automatic attempt before this time. */
   retryAt: number;
+  /** Failed automatic attempts that reached the provider. */
   attempts: number;
+  /** The cache was cleared since: diagnose afresh the next time the post is rendered. */
+  stale: boolean;
   /** Already reported to the daily counters as a blocklisted post. */
   counted: boolean;
   /** Folded post opened by the user. */
@@ -25,7 +28,7 @@ export interface PostState {
 }
 
 export function newState(handle: string): PostState {
-  return { handle, queued: false, manual: false, skipped: false, retryAt: 0, attempts: 0, counted: false, expanded: false };
+  return { handle, queued: false, manual: false, skipped: false, retryAt: 0, attempts: 0, stale: false, counted: false, expanded: false };
 }
 
 export type Tone = 'ai' | 'uncertain' | 'human' | 'pending' | 'error';

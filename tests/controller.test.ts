@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Controller as ControllerType } from '../src/content/controller';
 import type { ContentMessage } from '../src/shared/messages';
-import type { ContentView, DiagnosisRecord, ScanItem, ScanRequest } from '../src/shared/types';
+import type { ContentView, DiagnosisRecord, ErrorCode, ScanItem, ScanRequest } from '../src/shared/types';
 import { timeline, tweetHtml, type TweetFixture } from './fixtures';
 import { LONG, result } from './helpers';
 
@@ -12,11 +12,11 @@ const VIEW: ContentView = {
 const tweet = (id: string, over: Partial<TweetFixture> = {}): TweetFixture => ({ id, handle: 'alice', html: LONG, ...over });
 const record = (score: number, over: Partial<DiagnosisRecord> = {}): DiagnosisRecord => ({ ...result('', score), source: 'gemini', ...over });
 
-/** Reports every observed element as on screen, like a short timeline would be. */
+/** Every element is on screen, like in a short timeline, except for those without a box. */
 class FakeIO {
   constructor(private readonly cb: (e: unknown[]) => void) {}
   observe(target: Element) {
-    queueMicrotask(() => this.cb([{ target, isIntersecting: true }]));
+    queueMicrotask(() => this.cb([{ target, isIntersecting: !target.closest('[data-xas-view="hidden"]') }]));
   }
   unobserve() {}
   disconnect() {}
@@ -59,6 +59,7 @@ describe('Controller', () => {
   const click = (kind: string, selector: string, root?: ParentNode) =>
     host(kind, root)!.shadowRoot!.querySelector<HTMLElement>(selector)!.click();
   const scans = () => sent.flatMap((m) => (m.type === 'content:scan' ? m.requests : []));
+  const failed = (postId: string, code: ErrorCode): ScanItem => ({ postId, status: 'error', code, attempted: true });
   const pushResult = (postId: string, r: DiagnosisRecord) =>
     controller.onPush({ type: 'push:results', items: [{ postId, status: 'result', record: r }] });
 
@@ -193,10 +194,115 @@ describe('Controller', () => {
   });
 
   it('gives up on a post that keeps failing', async () => {
-    answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'network' });
+    answer = (r) => {
+      setTimeout(() => controller.onPush({ type: 'push:results', items: [failed(r.post.postId, 'http')] }), 100);
+      return { postId: r.post.postId, status: 'pending' };
+    };
     await start(timeline(tweet('1')));
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(scans()).toHaveLength(3);
+  });
+
+  it('waits out a long cooldown without giving up', async () => {
+    answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'rateLimited' });
+    await start(timeline(tweet('1')));
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(scans().length).toBeGreaterThan(3);
+    expect(scans().length).toBeLessThan(12);
+    answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(88) });
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(text('chip')).toContain('AI 88%');
+  });
+
+  describe('after the cache is cleared', () => {
+    it('still diagnoses a post on screen, once', async () => {
+      await start(timeline(tweet('1')), { autoScan: false });
+      controller.onPush({ type: 'push:cacheCleared' });
+      answer = (r) => ({ postId: r.post.postId, status: 'pending' });
+      controller.setView(VIEW);
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(scans()).toHaveLength(1);
+      pushResult('1', record(88));
+      expect(text('chip')).toContain('AI 88%');
+    });
+
+    it('still caps the attempts for a failing post', async () => {
+      answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'http', attempted: true });
+      await start(timeline(tweet('1')));
+      controller.onPush({ type: 'push:cacheCleared' });
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(scans()).toHaveLength(3);
+    });
+
+    it('still applies account changes to posts on screen', async () => {
+      answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(90, { source: 'repeat_offender' }) });
+      await start(timeline(tweet('1')));
+      controller.onPush({ type: 'push:cacheCleared' });
+      answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(5) });
+      controller.onPush({ type: 'push:accountReset', handle: 'alice' });
+      await settle();
+      expect(text('chip')).toBe('真人 · AI 5%');
+    });
+
+    it('keeps the badge on screen but diagnoses afresh when the post comes back', async () => {
+      await start(timeline(tweet('1')));
+      controller.onPush({ type: 'push:cacheCleared' });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(text('chip')).toContain('AI 88%');
+      expect(scans()).toHaveLength(1);
+      const main = document.querySelector('main')!;
+      const saved = timeline(tweet('1'));
+      main.innerHTML = '';
+      await settle();
+      main.outerHTML = saved;
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(scans()).toHaveLength(2);
+    });
+  });
+
+  it('drops repeat-offender verdicts of every account when the rules change', async () => {
+    answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(90, { source: 'repeat_offender' }) });
+    await start(timeline(tweet('1'), tweet('2', { handle: 'bob' })), { mode: 'hide' });
+    expect(document.querySelectorAll('[data-xas-view="hidden"]')).toHaveLength(2);
+    answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(5) });
+    controller.onPush({ type: 'push:accountReset' });
+    await settle();
+    expect(document.querySelector('[data-xas-view="hidden"]')).toBeNull();
+    expect(scans()).toHaveLength(4);
+  });
+
+  it.each([
+    ['in a timeline cell', timeline(tweet('1'))],
+    ['on its own', `<main>${tweetHtml(tweet('1'))}</main>`],
+  ])('reports a blocklisted post hidden from the start, %s', async (_, html) => {
+    answer = (r) => ({ postId: r.post.postId, status: 'result', record: record(100, { source: 'blocklist' }) });
+    await start(html, { mode: 'hide', blocklist: ['alice'] });
+    expect(document.querySelector('[data-xas-view="hidden"]')).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(scans()).toHaveLength(1);
+  });
+
+  it('forgets a cancelled request and scans again once allowed', async () => {
+    answer = (r) => ({ postId: r.post.postId, status: 'pending' });
+    await start(timeline(tweet('1')));
+    expect(text('chip')).toBe('诊断中…');
+    controller.setView({ ...VIEW, autoScan: false });
+    controller.onPush({ type: 'push:results', items: [{ postId: '1', status: 'cancelled' }] });
+    expect(host('chip')).toBeNull();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(scans()).toHaveLength(1);
+    controller.setView(VIEW);
+    await settle();
+    expect(scans()).toHaveLength(2);
+  });
+
+  it.each(['<div id="layers"></div>', '<div class="elsewhere"></div>'])('finds posts in a dialog under %s', async (container) => {
+    await start(timeline(tweet('1')) + container);
+    document.body.lastElementChild!.innerHTML = `<div role="dialog">${tweetHtml(tweet('2'))}</div>`;
+    await vi.advanceTimersByTimeAsync(1500);
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(text('chip', dialog)).toContain('AI 88%');
+    expect(host('shield', dialog)).not.toBeNull();
   });
 
   it('opens details, re-diagnoses and edits lists', async () => {
