@@ -29,17 +29,40 @@ h1 {
 
 .problem {
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 6px 10px;
   border: 0;
   border-radius: 8px;
   background: var(--warn-bg);
   color: var(--warn-ink);
   font-weight: 550;
+  text-align: left;
 }
 
 .problem[hidden] {
   display: none;
+}
+
+.problem > :last-child {
+  flex: none;
+}
+
+.what {
+  display: grid;
+  min-width: 0;
+}
+
+.what small {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
 }
 
 .controls {

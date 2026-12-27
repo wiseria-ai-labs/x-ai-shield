@@ -38,7 +38,7 @@ export abstract class BaseProvider implements DiagnosisProvider {
         latencyMs: elapsed(),
         model,
         errorCode: error.code,
-        errorMessage: error.status ? `HTTP ${error.status}` : undefined,
+        errorMessage: error.summary,
       };
     }
   }

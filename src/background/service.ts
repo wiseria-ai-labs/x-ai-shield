@@ -15,6 +15,7 @@ import type {
   DiagnosisResult,
   ErrorCode,
   Lists,
+  ModelListResult,
   PostInput,
   ProviderConfig,
   ScanItem,
@@ -35,14 +36,23 @@ const FAILURE_LIMIT = 3;
 const FLUSH_DELAY_MS = 1000;
 const MAX_FLUSH_DELAY_MS = 60_000;
 
-/** Why automatic Stage 2 calls are paused. Persisted so it survives worker restarts. */
+/** Why automatic Stage 2 calls are paused, and what went wrong last. Persisted so it survives worker restarts. */
 interface Status {
   authFailed: boolean;
   cooldownUntil: number;
   cooldownCode: ErrorCode;
+  /** Latest failure, kept for display until the provider succeeds or is changed. */
+  lastCode: ErrorCode | null;
+  lastDetail: string;
 }
 
-const CLEAR: Status = { authFailed: false, cooldownUntil: 0, cooldownCode: 'rateLimited' };
+const CLEAR: Status = {
+  authFailed: false,
+  cooldownUntil: 0,
+  cooldownCode: 'rateLimited',
+  lastCode: null,
+  lastDetail: '',
+};
 
 export interface ServiceDeps {
   kv: KV;
@@ -131,13 +141,32 @@ export class ShieldService {
         this.deps.push({ type: 'push:cacheCleared' });
         break;
       case 'page:testProvider': {
-        const problem = configProblem(message.providerId, message.config);
+        const problem = await this.draftProblem(message.providerId, message.config);
         if (problem) return { ok: false, latencyMs: 0, errorCode: problem };
-        if (!(await this.hasAccess(message.config))) return { ok: false, latencyMs: 0, errorCode: 'permission' };
         return this.makeProvider(message.providerId, message.config).testConnection();
       }
+      case 'page:listModels':
+        return this.listModels(message.providerId, message.config);
     }
     return this.dashboard();
+  }
+
+  /** What keeps an unsaved configuration from being used. */
+  private async draftProblem(id: string, config: ProviderConfig): Promise<ErrorCode | null> {
+    return configProblem(id, config) ?? ((await this.hasAccess(config)) ? null : 'permission');
+  }
+
+  private async listModels(id: string, config: ProviderConfig): Promise<ModelListResult> {
+    // The model is what the user is about to choose, so it may still be missing.
+    const problem = await this.draftProblem(id, { ...config, model: config.model || '-' });
+    if (problem) return { ok: false, errorCode: problem };
+    try {
+      const models = await this.makeProvider(id, config).listModels?.();
+      return models ? { ok: true, models } : { ok: false, errorCode: 'http' };
+    } catch (e) {
+      const { code, summary } = toProviderError(e);
+      return { ok: false, errorCode: code, errorMessage: summary };
+    }
   }
 
   // Stage 1
@@ -178,7 +207,7 @@ export class ShieldService {
         // Sent just before the page learned that auto-scan is off.
         if (!urgent && !this.settings.autoScan) return { postId, status: 'cancelled' };
         const problem = urgent ? this.configProblem() : this.problem();
-        if (problem) return { postId, status: 'error', code: problem };
+        if (problem) return this.refused(postId, problem);
         const hints = [...new Set([...(post.localHints ?? []), ...outcome.hints])];
         this.deps.onBusy?.(true);
         this.queue.enqueue({ ...post, localHints: hints.length ? hints : undefined }, urgent);
@@ -227,10 +256,10 @@ export class ShieldService {
     await this.refreshAccess();
     if (!current()) return undefined;
     const problem = urgent ? this.configProblem() : this.problem();
-    if (problem) return batch.map(({ postId }) => ({ postId, status: 'error', code: problem }));
+    if (problem) return batch.map(({ postId }) => this.refused(postId, problem));
 
     let results: DiagnosisResult[] = [];
-    let failure: ErrorCode = 'invalidResponse';
+    let failure: { code: ErrorCode; detail?: string } = { code: 'invalidResponse' };
     try {
       const provider = this.activeProvider();
       results = await withRetry(
@@ -246,7 +275,7 @@ export class ShieldService {
       // A replaced provider or key says nothing about the one now in use.
       if (!current()) return undefined;
       const error = toProviderError(e);
-      failure = error.code;
+      failure = { code: error.code, ...(error.summary ? { detail: error.summary } : {}) };
       this.onFailure(error);
       if (!wanted()) return undefined;
     }
@@ -254,7 +283,7 @@ export class ShieldService {
     const byId = new Map(results.map((r) => [r.postId, r]));
     return batch.map((post): ScanItem => {
       const result = byId.get(post.postId);
-      if (!result) return { postId: post.postId, status: 'error', code: failure, attempted: true };
+      if (!result) return { postId: post.postId, status: 'error', ...failure, attempted: true };
       const { score, verdict, reason, signals } = result;
       const record: DiagnosisRecord = { score, verdict, reason, signals, source: activeProvider, model };
       this.commit(post, record);
@@ -268,12 +297,15 @@ export class ShieldService {
 
   private onFailure(error: ProviderError): void {
     this.failures++;
+    const status: Status = { ...this.status, lastCode: error.code, lastDetail: error.summary ?? '' };
     if (error.code === 'authFailed') {
-      this.setStatus({ ...this.status, authFailed: true });
+      this.setStatus({ ...status, authFailed: true });
     } else if (error.code === 'rateLimited' || this.failures >= FAILURE_LIMIT) {
       const wait = Math.min(MAX_COOLDOWN_MS, Math.max(COOLDOWN_MS, error.retryAfterMs ?? 0));
       this.failures = 0;
-      this.setStatus({ ...this.status, cooldownUntil: this.now() + wait, cooldownCode: error.code });
+      this.setStatus({ ...status, cooldownUntil: this.now() + wait, cooldownCode: error.code });
+    } else {
+      this.setStatus(status);
     }
     const paused = this.problem();
     if (!paused) return;
@@ -281,9 +313,15 @@ export class ShieldService {
     if (dropped.length) {
       this.deps.push({
         type: 'push:results',
-        items: dropped.map((p) => ({ postId: p.postId, status: 'error', code: paused })),
+        items: dropped.map((p) => this.refused(p.postId, paused)),
       });
     }
+  }
+
+  /** A post that was not sent, with the server's explanation if a failure is what paused scanning. */
+  private refused(postId: string, code: ErrorCode): ScanItem {
+    const { lastCode, lastDetail } = this.status;
+    return { postId, status: 'error', code, ...(code === lastCode && lastDetail ? { detail: lastDetail } : {}) };
   }
 
   private setStatus(next: Status): void {
@@ -332,7 +370,7 @@ export class ShieldService {
     return (this.deps.createProvider ?? createProvider)(id, config);
   }
 
-  /** Changes whenever requests would go somewhere else or carry another key. */
+  /** Changes whenever requests would go somewhere else or carry another key or header. */
   private providerKey(): string {
     const { activeProvider, providers } = this.settings;
     return JSON.stringify([activeProvider, providers[activeProvider]]);
@@ -421,6 +459,7 @@ export class ShieldService {
   }
 
   private dashboard(): Dashboard {
+    const { lastCode, lastDetail } = this.status;
     return {
       settings: this.settings,
       lists: this.lists,
@@ -428,6 +467,7 @@ export class ShieldService {
       stats: this.stats.counts(),
       cacheCount: this.cache.size,
       problem: this.problem() ?? undefined,
+      lastError: lastCode ? { code: lastCode, detail: lastDetail || undefined } : undefined,
     };
   }
 

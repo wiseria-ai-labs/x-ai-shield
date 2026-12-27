@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShieldService } from '../src/background/service';
 import { ProviderError } from '../src/providers/errors';
 import type { TabPush } from '../src/shared/messages';
-import type { Dashboard, DiagnosisResult, PostInput, ScanItem, ScanRequest, Settings } from '../src/shared/types';
+import type { Dashboard, DiagnosisResult, PostInput, ProviderConfig, ScanItem, ScanRequest, Settings } from '../src/shared/types';
 import { MemoryKV, req, result } from './helpers';
 
 type Reply = (posts: PostInput[]) => DiagnosisResult[] | Promise<DiagnosisResult[]>;
@@ -18,11 +18,13 @@ describe('ShieldService', () => {
     reply?: Reply;
     hasAccess?: (origin: string) => Promise<boolean>;
     sleep?: () => Promise<void>;
+    listModels?: () => Promise<string[]>;
   }
-  function setup({ kv = new MemoryKV(), apiKey = 'k', reply = all(88), hasAccess, sleep }: Options = {}) {
+  function setup({ kv = new MemoryKV(), apiKey = 'k', reply = all(88), hasAccess, sleep, listModels = async () => ['m1'] }: Options = {}) {
     if (!kv.data.has('settings')) kv.data.set('settings', JSON.stringify({ providers: { gemini: { apiKey } } }));
     const provider = { reply, batches: [] as string[][], keys: [] as string[] };
     const pushes: TabPush[] = [];
+    const models: ProviderConfig[] = [];
     const onBusy = vi.fn();
     const service = new ShieldService({
       kv,
@@ -38,6 +40,10 @@ describe('ShieldService', () => {
           return provider.reply(posts);
         },
         testConnection: async () => ({ ok: true, latencyMs: 1 }),
+        listModels: async () => {
+          models.push(config);
+          return listModels();
+        },
       }),
     });
     const scan = async (...requests: ScanRequest[]) =>
@@ -46,6 +52,7 @@ describe('ShieldService', () => {
       kv,
       service,
       provider,
+      models,
       pushes,
       onBusy,
       scan,
@@ -379,6 +386,125 @@ describe('ShieldService', () => {
     s.kv.failing = false;
     await vi.advanceTimersByTimeAsync(10_000);
     expect([...s.kv.data.keys()].sort()).toEqual(['accountStats', 'dailyStats', 'pc:1', 'settings']);
+  });
+
+  describe('failure details', () => {
+    const broke = () => {
+      throw new ProviderError('http', 402, undefined, 'No balance');
+    };
+    const detail = 'HTTP 402 · No balance';
+
+    it('reach the page and, across restarts, the popup', async () => {
+      const s = setup({ reply: broke });
+      await s.scan(req('1'));
+      await s.settle();
+      expect(s.results()).toEqual([{ postId: '1', status: 'error', code: 'http', detail, attempted: true }]);
+      const seen = await setup({ kv: s.kv }).dashboard();
+      expect([seen.problem, seen.lastError]).toEqual([undefined, { code: 'http', detail }]);
+
+      for (const id of ['2', '3']) {
+        await s.scan(req(id));
+        await s.settle();
+      }
+      expect((await s.scan(req('4')))[0]).toEqual({ postId: '4', status: 'error', code: 'http', detail });
+      expect((await s.dashboard()).problem).toBe('http');
+    });
+
+    it('are forgotten on success and when the provider changes', async () => {
+      const s = setup({ reply: broke });
+      await s.scan(req('1'));
+      await s.settle();
+      s.provider.reply = all(5);
+      await s.scan(req('2'));
+      await s.settle();
+      expect((await s.dashboard()).lastError).toBeUndefined();
+
+      s.provider.reply = broke;
+      await s.scan(req('3'));
+      await s.settle();
+      expect((await s.dashboard()).lastError).toBeDefined();
+      await s.set({ threshold: 60 });
+      expect((await s.dashboard()).lastError).toBeDefined();
+      await s.set({ activeProvider: 'custom_api' });
+      expect((await s.dashboard()).lastError).toBeUndefined();
+    });
+
+    it('do not explain an unrelated problem', async () => {
+      let granted = true;
+      const s = setup({ reply: broke, hasAccess: async () => granted });
+      await s.scan(req('1'));
+      await s.settle();
+      granted = false;
+      await s.service.permissionsChanged();
+      expect((await s.scan(req('2')))[0]).toEqual({ postId: '2', status: 'error', code: 'permission' });
+    });
+  });
+
+  describe('custom headers', () => {
+    const openai = (value: string) => ({
+      activeProvider: 'openai_compatible',
+      providers: { openai_compatible: { baseUrl: 'https://o.test/v1', apiKey: 'k', model: 'm', headers: [{ name: 'X-Session', value }] } },
+    });
+
+    it('count as a provider change', async () => {
+      const s = setup({
+        reply: () => {
+          throw new ProviderError('authFailed', 401);
+        },
+      });
+      await s.set(openai('one'));
+      await s.scan(req('1'));
+      await s.settle();
+      expect((await s.dashboard()).problem).toBe('authFailed');
+      s.provider.reply = all(5);
+      await s.set(openai('two'));
+      expect((await s.dashboard()).problem).toBeUndefined();
+      expect((await s.scan(req('1')))[0]!.status).toBe('pending');
+    });
+
+    it('are persisted but never shown to content scripts', async () => {
+      const s = setup();
+      await s.set(openai('session-secret'));
+      expect((await setup({ kv: s.kv }).dashboard()).settings.providers.openai_compatible!.headers).toEqual([
+        { name: 'X-Session', value: 'session-secret' },
+      ]);
+      const answers = [await s.service.handleContent({ type: 'content:view' }), await s.scan(req('1'))];
+      await s.settle();
+      expect(JSON.stringify([answers, s.pushes])).not.toMatch(/session-secret|x-session|headers/i);
+    });
+  });
+
+  describe('model list', () => {
+    const config: ProviderConfig = { baseUrl: 'https://o.test/v1', apiKey: 'k', model: '', headers: [{ name: 'X-A', value: '1' }] };
+    const list = (s: ReturnType<typeof setup>, over: Partial<ProviderConfig> = {}) =>
+      s.service.handlePage({ type: 'page:listModels', providerId: 'openai_compatible', config: { ...config, ...over } });
+
+    it('is fetched with the unsaved configuration', async () => {
+      const s = setup();
+      expect(await list(s)).toEqual({ ok: true, models: ['m1'] });
+      expect(s.models).toEqual([config]);
+    });
+
+    it('is not requested without host access, a key, or with bad headers', async () => {
+      const s = setup({ hasAccess: async (origin) => !origin.includes('o.test') });
+      expect(await list(s)).toEqual({ ok: false, errorCode: 'permission' });
+      expect(await list(s, { apiKey: '' })).toEqual({ ok: false, errorCode: 'noApiKey' });
+      const bad = { ...config, headers: [{ name: 'X-A', value: 'a\r\nb' }] };
+      expect(await list(s, bad)).toEqual({ ok: false, errorCode: 'invalidHeader' });
+      expect(await s.service.handlePage({ type: 'page:testProvider', providerId: 'openai_compatible', config: { ...bad, model: 'm' } }))
+        .toMatchObject({ ok: false, errorCode: 'invalidHeader' });
+      expect(s.models).toEqual([]);
+    });
+
+    it('passes on why it failed', async () => {
+      const s = setup({
+        listModels: async () => {
+          throw new ProviderError('http', 404, undefined, 'Not Found');
+        },
+      });
+      expect(await list(s)).toEqual({ ok: false, errorCode: 'http', errorMessage: 'HTTP 404 · Not Found' });
+      expect((await s.dashboard()).lastError).toBeUndefined();
+    });
   });
 
   it('clears the cache', async () => {

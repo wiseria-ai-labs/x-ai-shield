@@ -36,9 +36,13 @@ export interface ProviderHealthCheckResult {
   latencyMs: number;
   model?: string;
   errorCode?: ErrorCode;
-  /** Short and safe to show, e.g. "HTTP 404". Never contains provider text or credentials. */
+  /** Short and safe to show as text, e.g. "HTTP 404 · Unknown model". Never contains credentials. */
   errorMessage?: string;
 }
+
+export type ModelListResult =
+  | { ok: true; models: string[] }
+  | { ok: false; errorCode: ErrorCode; errorMessage?: string };
 
 /**
  * The only seam between the extension and any classifier. A hosted service is
@@ -48,12 +52,21 @@ export interface DiagnosisProvider {
   readonly id: string;
   diagnoseBatch(posts: DiagnosisInput[], opts?: DiagnoseOptions): Promise<DiagnosisResult[]>;
   testConnection(): Promise<ProviderHealthCheckResult>;
+  /** Absent when the service has no model list. */
+  listModels?(): Promise<string[]>;
+}
+
+export interface CustomHeader {
+  name: string;
+  value: string;
 }
 
 export interface ProviderConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** Sent with every request, for providers whose meta says `customHeaders`. As sensitive as the key. */
+  headers?: CustomHeader[];
 }
 
 export interface Settings {
@@ -97,6 +110,7 @@ export type ErrorCode =
   | 'invalidResponse'
   | 'customUrlRequired'
   | 'modelRequired'
+  | 'invalidHeader'
   | 'permission';
 
 /** Settings subset a content script may see. Deliberately excludes provider config. */
@@ -126,8 +140,11 @@ export type ScanItem =
   | { postId: string; status: 'whitelisted' }
   /** Taken off the queue before it was sent, because the user switched scanning off. */
   | { postId: string; status: 'cancelled' }
-  /** `attempted`: the provider was really asked, as opposed to scanning being paused. */
-  | { postId: string; status: 'error'; code: ErrorCode; attempted?: boolean };
+  /**
+   * `attempted`: the provider was really asked, as opposed to scanning being paused.
+   * `detail`: sanitized but untrusted server text.
+   */
+  | { postId: string; status: 'error'; code: ErrorCode; detail?: string; attempted?: boolean };
 
 export type AccountAction = 'block' | 'unblock' | 'whitelist' | 'unwhitelist' | 'resetEscalation';
 
@@ -144,4 +161,6 @@ export interface Dashboard {
   cacheCount: number;
   /** Reason Stage 2 is currently not running, if any. */
   problem?: ErrorCode;
+  /** The provider's latest failure, until it succeeds or is changed. */
+  lastError?: { code: ErrorCode; detail?: string };
 }

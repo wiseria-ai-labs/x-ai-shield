@@ -10,6 +10,17 @@ export function truncate(text: string, max: number): string {
   return chars.length <= max ? text : chars.slice(0, max).join('');
 }
 
+/** Truncate by code point, marking the cut. */
+export function ellipsize(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length <= max ? text : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+}
+
+/** Collapse to one line; control and bidi-override characters could garble the surrounding UI. */
+export function singleLine(text: string): string {
+  return text.replace(/[\p{Cc}\u200E\u200F\u202A-\u202E\u2066-\u2069]+/gu, ' ').replace(/\s+/g, ' ').trim();
+}
+
 /** Too little prose to be worth a classifier call (D11). */
 export function isShortText(text: string): boolean {
   const body = text

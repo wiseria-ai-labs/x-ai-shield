@@ -1,3 +1,4 @@
+import { checkHeaders } from '../providers/headers';
 import { PROVIDER_META, providerMeta } from '../providers/meta';
 import type { DisplayMode, Lists, ProviderConfig, Settings } from './types';
 import { normalizeHandle } from './handles';
@@ -17,7 +18,10 @@ export function defaultSettings(): Settings {
     escalationThreshold: ESCALATION.default,
     activeProvider: 'gemini',
     providers: Object.fromEntries(
-      PROVIDER_META.map((m) => [m.id, { baseUrl: m.defaultBaseUrl, apiKey: '', model: m.defaultModel }]),
+      PROVIDER_META.map((m) => [
+        m.id,
+        { baseUrl: m.defaultBaseUrl, apiKey: '', model: m.defaultModel, ...(m.customHeaders ? { headers: [] } : {}) },
+      ]),
     ),
   };
 }
@@ -41,6 +45,7 @@ export function normalizeSettings(raw: unknown): Settings {
       baseUrl: str(stored[id]?.baseUrl, def.baseUrl) || def.baseUrl,
       apiKey: str(stored[id]?.apiKey, ''),
       model: str(stored[id]?.model, def.model) || def.model,
+      ...(def.headers ? { headers: checkHeaders(stored[id]?.headers).headers } : {}),
     };
   }
   return {

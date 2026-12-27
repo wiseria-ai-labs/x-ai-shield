@@ -193,6 +193,30 @@ describe('Controller', () => {
     expect(sent.at(-1)).toEqual({ type: 'content:openOptions' });
   });
 
+  it('explains a failure in the tooltip, as text', async () => {
+    const detail = 'HTTP 402 · <img src=x>';
+    answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'http', detail, attempted: true });
+    await start(timeline(tweet('1')), { autoScan: false });
+    click('shield', 'button');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(text('chip')).toBe('诊断失败请求被拒绝');
+    expect(host('chip')!.shadowRoot!.querySelector('.chip')!.getAttribute('title')).toBe(`请求被拒绝 · ${detail}`);
+  });
+
+  it('explains a failed re-diagnosis in the open popover', async () => {
+    await start(timeline(tweet('1')));
+    click('chip', '.chip');
+    const failure = () => host('popover')!.shadowRoot!.querySelector('.failure');
+    expect(failure()).toBeNull();
+    answer = (r) => ({ postId: r.post.postId, status: 'error', code: 'http', detail: 'HTTP 402 · <img src=x>', attempted: true });
+    click('popover', '[data-action="rediagnose"]');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failure()!.textContent).toBe('请求被拒绝 · HTTP 402 · <img src=x>');
+    expect(failure()!.children).toHaveLength(0);
+    pushResult('1', record(88));
+    expect(failure()).toBeNull();
+  });
+
   it('gives up on a post that keeps failing', async () => {
     answer = (r) => {
       setTimeout(() => controller.onPush({ type: 'push:results', items: [failed(r.post.postId, 'http')] }), 100);

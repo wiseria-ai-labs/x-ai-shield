@@ -1,7 +1,8 @@
 import type { DiagnoseOptions, DiagnosisResult, PostInput } from '../shared/types';
 import { BaseProvider, TunableRequest } from './base';
 import { ProviderError } from './errors';
-import { parseBody, trimSlash } from './http';
+import { getJson, parseBody, trimSlash } from './http';
+import { parseModels } from './models';
 import { parseReply } from './parse';
 import { systemPrompt, userPrompt } from './prompt';
 import { GEMINI_RESPONSE_SCHEMA } from './schema';
@@ -20,6 +21,12 @@ function thinkingConfig(model: string): object | undefined {
 export class GeminiProvider extends BaseProvider {
   readonly id = 'gemini';
   private readonly request = new TunableRequest([{ name: 'thinking', rejectedBy: /thinking/i }]);
+
+  async listModels(): Promise<string[]> {
+    const url = `${trimSlash(this.config.baseUrl)}/models?pageSize=1000`;
+    const ids = parseModels(await getJson(url, { 'x-goog-api-key': this.config.apiKey }));
+    return ids.map((id) => id.replace(/^models\//, ''));
+  }
 
   async diagnoseBatch(posts: PostInput[], opts: DiagnoseOptions = { language: 'zh' }): Promise<DiagnosisResult[]> {
     const model = this.config.model.replace(/^models\//, '');

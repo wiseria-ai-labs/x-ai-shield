@@ -1,4 +1,5 @@
 import type { DiagnosisResult, Lang, PostInput } from '../shared/types';
+import { ellipsize, singleLine } from '../shared/text';
 import { rubricVerdict } from '../shared/verdict';
 import { ProviderError } from './errors';
 import { withLocalIds } from './prompt';
@@ -38,11 +39,7 @@ function cleanScore(raw: unknown): number | null {
 
 export function cleanReason(raw: unknown, lang: Lang): string {
   if (typeof raw !== 'string') return '';
-  // Control and bidi-override characters could garble the surrounding UI.
-  const line = raw.replace(/[\p{Cc}\u200E\u200F\u202A-\u202E\u2066-\u2069]+/gu, ' ').replace(/\s+/g, ' ').trim();
-  const chars = Array.from(line);
-  const max = REASON_MAX[lang];
-  return chars.length <= max ? line : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+  return ellipsize(singleLine(raw), REASON_MAX[lang]);
 }
 
 function cleanSignals(raw: unknown): string[] {

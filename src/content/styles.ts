@@ -62,6 +62,7 @@ button[disabled] { opacity: .5; cursor: default; }
 .head .t-ai { color: var(--ai); } .head .t-uncertain { color: var(--un); }
 .head .src { font-size: 12px; color: var(--muted); text-align: right; }
 .why { margin: 4px 0 0; overflow-wrap: anywhere; }
+.failure { font-size: 12px; color: var(--muted); }
 .signals { display: flex; flex-wrap: wrap; gap: 4px; margin: 10px 0 0; padding: 0; list-style: none; }
 .signals li { padding: 1px 7px; border-radius: 5px; font-size: 12px; background: var(--hover); }
 .actions { display: flex; flex-wrap: wrap; gap: 2px; margin: 10px -6px -6px; padding-top: 6px; border-top: 1px solid var(--line); }

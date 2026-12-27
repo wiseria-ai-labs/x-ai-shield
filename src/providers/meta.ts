@@ -17,6 +17,10 @@ export interface ProviderMeta {
   /** 'remote': a key is needed except for loopback servers such as Ollama. */
   apiKey: 'required' | 'remote' | 'optional';
   modelRequired: boolean;
+  /** The user may add HTTP headers of their own. */
+  customHeaders?: boolean;
+  /** The service can list its models. */
+  listsModels?: boolean;
 }
 
 export const PROVIDER_META: readonly ProviderMeta[] = [
@@ -28,16 +32,19 @@ export const PROVIDER_META: readonly ProviderMeta[] = [
     defaultModel: 'gemini-2.5-flash',
     apiKey: 'required',
     modelRequired: true,
+    listsModels: true,
   },
   {
     id: 'openai_compatible',
     label: 'provider.openaiCompatible',
     sourceLabel: 'popover.source.openaiCompatible',
     defaultBaseUrl: 'https://api.openai.com/v1',
-    defaultModel: '',
+    defaultModel: 'deepseek-v4.1-flash-fast',
     modelPlaceholder: 'provider.modelPlaceholder.openai',
     apiKey: 'remote',
     modelRequired: true,
+    customHeaders: true,
+    listsModels: true,
   },
   {
     id: 'custom_api',

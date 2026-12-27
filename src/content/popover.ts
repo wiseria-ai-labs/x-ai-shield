@@ -13,6 +13,8 @@ export interface PopoverModel {
   title: string;
   source?: string;
   reason?: string;
+  /** Why the latest re-diagnosis failed. */
+  failure?: string;
   signals: string[];
   actions: PopoverAction[];
 }
@@ -55,6 +57,7 @@ export class Popover {
           model.source ? h('span', { class: 'src' }, model.source) : null,
         ),
         model.reason ? h('p', { class: 'why' }, model.reason) : null,
+        model.failure ? h('p', { class: 'why failure' }, model.failure) : null,
         model.signals.length
           ? h('ul', { class: 'signals' }, ...model.signals.map((s) => h('li', {}, s)))
           : null,

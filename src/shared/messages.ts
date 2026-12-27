@@ -2,6 +2,7 @@ import type {
   AccountAction,
   ContentView,
   Dashboard,
+  ModelListResult,
   ProviderConfig,
   ProviderHealthCheckResult,
   ScanItem,
@@ -23,7 +24,8 @@ export type PageMessage =
   | { type: 'page:settings'; patch: Partial<Settings> }
   | { type: 'page:account'; action: AccountAction; handle: string }
   | { type: 'page:clearCache' }
-  | { type: 'page:testProvider'; providerId: string; config: ProviderConfig };
+  | { type: 'page:testProvider'; providerId: string; config: ProviderConfig }
+  | { type: 'page:listModels'; providerId: string; config: ProviderConfig };
 
 export type Message = ContentMessage | PageMessage;
 
@@ -38,6 +40,7 @@ export interface Responses {
   'page:account': Dashboard;
   'page:clearCache': Dashboard;
   'page:testProvider': ProviderHealthCheckResult;
+  'page:listModels': ModelListResult;
 }
 
 /** Background -> every X tab. */

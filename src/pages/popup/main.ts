@@ -44,10 +44,11 @@ function build(s: Settings, l: Lang): (d: Dashboard) => void {
     window.close();
   };
   const problemText = h('span', {});
+  const problemDetail = h('small', {});
   const problem = h(
     'button',
     { type: 'button', class: 'problem', hidden: true },
-    problemText,
+    h('span', { class: 'what' }, problemText, problemDetail),
     h('span', {}, t(l, 'popup.status.configure')),
   );
   problem.addEventListener('click', openOptions);
@@ -85,10 +86,15 @@ function build(s: Settings, l: Lang): (d: Dashboard) => void {
     mode.set(now.mode);
     threshold.set(now.threshold);
     document.body.classList.toggle('off', !now.enabled);
-    problem.hidden = !d.problem;
-    if (d.problem) {
-      const key = PROBLEMS[d.problem];
-      problemText.textContent = key ? t(l, key) : errorText(l, d.problem);
+    const code = d.problem ?? d.lastError?.code;
+    problem.hidden = !code;
+    if (code) {
+      // A past failure is not a pause such as "cooling down".
+      const key = d.problem && PROBLEMS[d.problem];
+      const detail = (d.lastError?.code === code && d.lastError.detail) || '';
+      problemText.textContent = key ? t(l, key) : errorText(l, code);
+      problemDetail.textContent = detail;
+      problemDetail.title = detail;
     }
     scanned.value.textContent = String(d.stats.scanned);
     flagged.value.textContent = String(d.stats.flagged);

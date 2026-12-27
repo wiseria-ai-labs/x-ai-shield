@@ -59,9 +59,10 @@ export function button(className: string, label: string, onClick: () => void, at
 }
 
 function chip(model: ChipModel, onClick: () => void): HTMLButtonElement {
+  const title = model.title ?? model.reason;
   const el = button(`chip ${model.tone}`, '', onClick, {
     'aria-haspopup': 'dialog',
-    ...(model.reason ? { title: model.reason } : {}),
+    ...(title ? { title } : {}),
   });
   el.append(h('b', {}, model.label));
   if (model.reason) el.append(h('span', { class: 'reason' }, model.reason));

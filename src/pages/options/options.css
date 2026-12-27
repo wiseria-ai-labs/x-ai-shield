@@ -54,8 +54,85 @@ h2 {
   border-color: var(--ai);
 }
 
-.form .field > label {
-  width: 96px;
+.form .field > :first-child {
+  width: 112px;
+}
+
+.form .field > .btn {
+  margin-right: auto;
+}
+
+.field.multiline {
+  align-items: flex-start;
+}
+
+.field.multiline > :first-child {
+  line-height: 34px;
+}
+
+.headers {
+  display: grid;
+  flex: 1;
+  gap: 8px;
+  justify-items: start;
+  min-width: 0;
+}
+
+.headers .with-button {
+  width: 100%;
+}
+
+.headers .name {
+  flex: 1;
+}
+
+.headers .value {
+  flex: 1.4;
+}
+
+.headers [data-invalid] .text {
+  border-color: var(--ai);
+}
+
+/* Free text with an arrow that opens the complete list of models. */
+.combo {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.combo:has(select:not([hidden])) .text {
+  padding-right: 32px;
+}
+
+.combo select {
+  appearance: none;
+  position: absolute;
+  inset: 1px 1px 1px auto;
+  width: 30px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: transparent;
+  cursor: pointer;
+}
+
+.combo:has(select:not([hidden]))::after {
+  content: '';
+  position: absolute;
+  top: 12px;
+  right: 13px;
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.combo option {
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .form .segmented {

@@ -4,7 +4,7 @@ import type { ContentMessage, Responses, TabPush } from '../shared/messages';
 import type { AccountAction, ContentView, ScanItem, ScanRequest } from '../shared/types';
 import { ARTICLE, extractPost, identify, noteSections, ownTextNode, readText, type PageContext } from './extract';
 import { Popover, showToast, type PopoverAction, type PopoverModel } from './popover';
-import { currentRecord, newState, present, recordChip, type PostState } from './state';
+import { currentRecord, failureText, newState, present, recordChip, type PostState } from './state';
 import { syncTheme } from './theme';
 import { chipRow, createHost, foldBar, shieldButton, type Host } from './ui';
 
@@ -299,6 +299,7 @@ export class Controller {
       state.pendingSince = Date.now();
       state.queued = false;
       state.error = undefined;
+      state.errorDetail = undefined;
       state.manual = manual;
     }
     const items = await this.transport.send({ type: 'content:scan', requests });
@@ -323,6 +324,7 @@ export class Controller {
       state.queued = false;
       if (item.status === 'result') {
         state.error = undefined;
+        state.errorDetail = undefined;
         state.skipped = false;
         if (item.record.source === 'blocklist') state.counted = true;
         else {
@@ -333,6 +335,7 @@ export class Controller {
         state.skipped = true;
       } else if (item.status === 'error') {
         state.error = item.code;
+        state.errorDetail = item.detail;
         state.retryAt = Date.now() + RETRY_MS;
         // Replies like "cooling down" cost nothing, so they do not use up the post's chances.
         if (item.attempted && !state.manual) state.attempts++;
@@ -424,6 +427,7 @@ export class Controller {
       title: label,
       source: source.filter(Boolean).join(' · '),
       reason: reasonText(lang, record),
+      failure: b.state.manual && !blocked ? failureText(b.state, view) : undefined,
       signals: record.signals.map((s) => signalLabel(lang, s)),
       actions,
     };

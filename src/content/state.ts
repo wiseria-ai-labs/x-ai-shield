@@ -14,6 +14,8 @@ export interface PostState {
   /** The outstanding or last request came from a click, so its outcome must be visible. */
   manual: boolean;
   error?: ErrorCode;
+  /** What the server said about it: untrusted, already sanitized. */
+  errorDetail?: string;
   skipped: boolean;
   /** No automatic attempt before this time. */
   retryAt: number;
@@ -37,6 +39,8 @@ export interface ChipModel {
   tone: Tone;
   label: string;
   reason?: string;
+  /** Tooltip, when there is more to say than `reason`. */
+  title?: string;
   collapse?: string;
 }
 
@@ -63,6 +67,11 @@ export function recordChip(record: DiagnosisRecord, view: ContentView): ChipMode
   };
 }
 
+/** The last failure in full, e.g. "请求被拒绝 · HTTP 402 · Insufficient balance". */
+export function failureText(state: PostState, view: ContentView): string | undefined {
+  return state.error && [errorText(view.lang, state.error), state.errorDetail].filter(Boolean).join(' · ');
+}
+
 /** Pure mapping from knowledge + settings to what is shown on the card. */
 export function present(state: PostState, view: ContentView, isFocal: boolean): Presentation {
   if (view.whitelist.includes(state.handle)) return { hidden: false };
@@ -74,7 +83,12 @@ export function present(state: PostState, view: ContentView, isFocal: boolean): 
     : state.error && state.manual && !record
       ? state.error === 'noApiKey'
         ? { tone: 'error', label: t(view.lang, 'badge.errorNoKey') }
-        : { tone: 'error', label: t(view.lang, 'badge.error'), reason: errorText(view.lang, state.error) }
+        : {
+            tone: 'error',
+            label: t(view.lang, 'badge.error'),
+            reason: errorText(view.lang, state.error),
+            title: failureText(state, view),
+          }
       : undefined;
 
   if (!record) return { chip: activity, hidden: false };

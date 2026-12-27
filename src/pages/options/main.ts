@@ -1,18 +1,20 @@
 import { configProblem, originPattern } from '../../providers/config';
+import { checkHeaders, type HeaderIssue } from '../../providers/headers';
 import { PROVIDER_META, providerMeta } from '../../providers/meta';
+import { applyOpenCodeGo } from '../../providers/presets';
 import { h } from '../../shared/dom';
 import { normalizeHandle } from '../../shared/handles';
 import { errorText, t, type StringKey } from '../../shared/i18n';
 import { send } from '../../shared/messages';
 import { ESCALATION } from '../../shared/settings';
-import type { AccountAction, Dashboard, DisplayMode, Lang, ProviderConfig, Settings } from '../../shared/types';
+import type { AccountAction, CustomHeader, Dashboard, DisplayMode, ErrorCode, Lang, ProviderConfig, Settings } from '../../shared/types';
 import { field, segmented, thresholdSlider, toggle } from '../controls';
 
 const app = document.getElementById('app')!;
 let lang: Lang | undefined;
 let refresh: (d: Dashboard) => void = () => undefined;
 /** Unsaved provider edits; outside build() so that changing the language keeps them. */
-let form: { selected: string; drafts: Record<string, ProviderConfig> } | undefined;
+let form: { selected: string; drafts: Record<string, ProviderConfig>; models: Record<string, string[]> } | undefined;
 
 function show(d: Dashboard): void {
   if (d.settings.reasonLang !== lang) {
@@ -51,7 +53,7 @@ function btn(label: string, onClick: () => void, className = 'btn'): HTMLButtonE
 
 function providerSection(settings: Settings, l: Lang): HTMLElement {
   // Edits stay in these drafts until saved; each provider keeps its own values.
-  const edit = (form ??= { selected: settings.activeProvider, drafts: structuredClone(settings.providers) });
+  const edit = (form ??= { selected: settings.activeProvider, drafts: structuredClone(settings.providers), models: {} });
 
   const input = (id: string, type = 'text') =>
     h('input', { id, type, class: 'text', autocomplete: 'off', spellcheck: 'false' });
@@ -72,6 +74,64 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     status.className = `status ${tone}`;
   };
 
+  const headerList = h('div', { class: 'headers' });
+  const headerRow = (header: CustomHeader): HTMLElement => {
+    const cell = (part: 'name' | 'value') => {
+      const label = t(l, `provider.headers.${part}`);
+      const el = h('input', {
+        type: 'text', class: `text ${part}`, placeholder: label, 'aria-label': label, autocomplete: 'off', spellcheck: 'false',
+      });
+      el.value = header[part];
+      el.addEventListener('input', () => {
+        header[part] = el.value;
+        el.parentElement!.removeAttribute('data-invalid');
+      });
+      return el;
+    };
+    const remove = btn('×', () => {
+      const draft = edit.drafts[edit.selected]!;
+      draft.headers = draft.headers?.filter((x) => x !== header);
+      showHeaders();
+      addHeader.focus();
+    });
+    remove.setAttribute('aria-label', t(l, 'common.remove'));
+    return h('div', { class: 'with-button' }, cell('name'), cell('value'), remove);
+  };
+  const showHeaders = () =>
+    headerList.replaceChildren(...(edit.drafts[edit.selected]!.headers ?? []).map(headerRow), addHeader);
+  const addHeader = btn(t(l, 'common.add'), () => {
+    (edit.drafts[edit.selected]!.headers ??= []).push({ name: '', value: '' });
+    showHeaders();
+    headerList.querySelector<HTMLInputElement>('.with-button:nth-last-child(2) .name')!.focus();
+  });
+  const headersField = h(
+    'div',
+    { class: 'field multiline', role: 'group', 'aria-label': t(l, 'provider.headers') },
+    h('span', {}, t(l, 'provider.headers')),
+    headerList,
+  );
+  const presetField = field(
+    t(l, 'provider.preset'),
+    btn(t(l, 'provider.preset.openCodeGo'), () => {
+      edit.drafts[edit.selected] = applyOpenCodeGo(edit.drafts[edit.selected]!);
+      delete edit.models[edit.selected];
+      load();
+    }),
+  );
+
+  // Not a datalist: that only offers what matches the text already in the field.
+  const modelList = h('select', { 'aria-label': t(l, 'provider.models') });
+  modelList.addEventListener('change', () => {
+    model.value = modelList.value;
+    sync();
+  });
+  const showModels = () => {
+    const models = edit.models[edit.selected] ?? [];
+    modelList.replaceChildren(...models.map((id) => h('option', { value: id }, id)));
+    modelList.hidden = !models.length;
+    modelList.selectedIndex = models.indexOf(model.value.trim());
+  };
+
   const load = () => {
     const meta = providerMeta(edit.selected)!;
     const draft = edit.drafts[edit.selected]!;
@@ -80,22 +140,39 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     apiKey.value = draft.apiKey;
     model.value = draft.model;
     model.placeholder = meta.modelPlaceholder ? t(l, meta.modelPlaceholder) : meta.defaultModel;
+    headersField.hidden = presetField.hidden = !meta.customHeaders;
+    fetchModels.hidden = !meta.listsModels;
+    showHeaders();
+    showModels();
     setRevealed(false);
     report('');
   };
-  for (const el of [baseUrl, apiKey, model]) {
-    el.addEventListener('input', () => {
-      edit.drafts[edit.selected] = { baseUrl: baseUrl.value, apiKey: apiKey.value, model: model.value };
-    });
-  }
-  const read = (): ProviderConfig => {
+  const sync = () => {
+    const draft = edit.drafts[edit.selected]!;
+    // A list from another server says nothing about this one.
+    if (draft.baseUrl !== baseUrl.value) delete edit.models[edit.selected];
+    Object.assign(draft, { baseUrl: baseUrl.value, apiKey: apiKey.value, model: model.value });
+    showModels();
+  };
+  for (const el of [baseUrl, apiKey, model]) el.addEventListener('input', sync);
+
+  /** The form as it would be saved, or undefined after pointing out a header that cannot be sent. */
+  const read = (): ProviderConfig | undefined => {
     const meta = providerMeta(edit.selected)!;
+    const { headers, issues } = checkHeaders(edit.drafts[edit.selected]!.headers);
+    if (issues.length) {
+      for (const { index } of issues) headerList.children[index]!.setAttribute('data-invalid', '');
+      return void report(issueText(issues[0]!), 'bad');
+    }
     return {
       baseUrl: baseUrl.value.trim() || meta.defaultBaseUrl,
       apiKey: apiKey.value.trim(),
       model: model.value.trim() || meta.defaultModel,
+      ...(meta.customHeaders ? { headers } : {}),
     };
   };
+  const issueText = ({ kind, name }: HeaderIssue) =>
+    t(l, `provider.headers.issue.${kind}`, { name: name || t(l, 'provider.headers.name') });
 
   /**
    * Host access is requested here because Chrome only shows the prompt while
@@ -106,10 +183,12 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
 
   const save = btn(t(l, 'common.save'), () => void onSave(), 'btn primary');
   const test = btn(t(l, 'provider.testConnection'), () => void onTest());
+  const fetchModels = btn(t(l, 'provider.fetchModels'), () => void onFetchModels());
 
   const onSave = async () => {
     const { selected } = edit;
     const config = read();
+    if (!config) return;
     const problem = configProblem(selected, config);
     if (problem === 'customUrlRequired') return report(errorText(l, problem), 'bad');
     // Without host access every request would fail, so keep whatever works now.
@@ -119,23 +198,53 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     else report(t(l, 'common.saved'), 'ok');
   };
 
-  const onTest = async () => {
+  /** Runs a request with the unsaved form. `ask` resolves to the message to show; `failed` words an error. */
+  const probe = async (
+    button: HTMLButtonElement,
+    [busy, failed]: [StringKey, StringKey],
+    ask: (providerId: string, config: ProviderConfig) => Promise<{ ok: string } | { errorCode?: ErrorCode; errorMessage?: string }>,
+    ignore?: ErrorCode,
+  ) => {
     const { selected } = edit;
     const config = read();
-    const fail = (error: string) => report(t(l, 'provider.testFail', { error }), 'bad');
+    if (!config) return;
+    const fail = (code: ErrorCode, detail?: string) =>
+      report(t(l, failed, { error: [errorText(l, code), detail].filter(Boolean).join(' · ') }), 'bad');
     const problem = configProblem(selected, config);
-    if (problem) return fail(errorText(l, problem));
-    test.disabled = true;
-    report(t(l, 'provider.testing'));
+    if (problem && problem !== ignore) return fail(problem);
+    button.disabled = true;
+    report(t(l, busy));
     try {
-      if (!(await requestAccess(config))) return fail(errorText(l, 'permission'));
-      const r = await send({ type: 'page:testProvider', providerId: selected, config });
-      if (r.ok) report(t(l, 'provider.testOk', { ms: r.latencyMs }), 'ok');
-      else fail([errorText(l, r.errorCode ?? 'network'), r.errorMessage].filter(Boolean).join(' · '));
+      const granted = await requestAccess(config);
+      const r = granted ? await ask(selected, config) : { errorCode: 'permission' as const };
+      // The answer belongs to a form that is no longer shown.
+      if (edit.selected !== selected) return;
+      if ('ok' in r) report(r.ok, 'ok');
+      else fail(r.errorCode ?? 'network', r.errorMessage);
     } finally {
-      test.disabled = false;
+      button.disabled = false;
     }
   };
+
+  const onTest = () =>
+    probe(test, ['provider.testing', 'provider.testFail'], async (providerId, config) => {
+      const { ok, latencyMs, ...error } = await send({ type: 'page:testProvider', providerId, config });
+      return ok ? { ok: t(l, 'provider.testOk', { ms: latencyMs }) } : error;
+    });
+
+  const onFetchModels = () =>
+    probe(
+      fetchModels,
+      ['provider.fetchingModels', 'provider.fetchModelsFail'],
+      async (providerId, config) => {
+        const r = await send({ type: 'page:listModels', providerId, config });
+        if (!r.ok) return { errorCode: r.errorCode, errorMessage: r.errorMessage };
+        edit.models[providerId] = r.models;
+        showModels();
+        return { ok: t(l, 'provider.modelCount', { count: r.models.length }) };
+      },
+      'modelRequired',
+    );
 
   const type = segmented(
     t(l, 'provider.type'),
@@ -155,9 +264,11 @@ function providerSection(settings: Settings, l: Lang): HTMLElement {
     { class: 'form' },
     h('h2', {}, t(l, 'options.section.provider')),
     type.el,
+    presetField,
     labelled('provider.baseUrl', 'baseUrl', baseUrl),
     labelled('provider.apiKey', 'apiKey', h('div', { class: 'with-button' }, apiKey, reveal)),
-    labelled('provider.model', 'model', model),
+    labelled('provider.model', 'model', h('div', { class: 'with-button' }, h('div', { class: 'combo' }, model, modelList), fetchModels)),
+    headersField,
     h('div', { class: 'actions' }, save, test, status),
   );
 }

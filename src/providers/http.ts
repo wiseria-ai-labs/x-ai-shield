@@ -1,3 +1,5 @@
+import type { ErrorCode } from '../shared/types';
+import { errorDetail } from './detail';
 import { ProviderError } from './errors';
 
 export const REQUEST_TIMEOUT_MS = 15_000;
@@ -7,13 +9,34 @@ export interface HttpResponse {
   ok: boolean;
   body: string;
   headers: Headers;
+  /** Credentials the request carried, which the reply may echo. */
+  secrets: string[];
 }
 
-/** POST JSON with a hard timeout covering headers and body. */
-export async function postJson(
+export function postJson(
   url: string,
   headers: Record<string, string>,
   payload: unknown,
+  signal?: AbortSignal,
+): Promise<HttpResponse> {
+  return request(url, headers, { method: 'POST', body: JSON.stringify(payload) }, signal);
+}
+
+export function getJson(url: string, headers: Record<string, string>): Promise<HttpResponse> {
+  return request(url, headers, { method: 'GET' });
+}
+
+function secretsOf(url: string, headers: Record<string, string>): string[] {
+  const values = Object.values(headers).flatMap((v) => [v, v.replace(/^\w+\s+/, '')]); // with and without "Bearer"
+  const params = URL.canParse(url) ? [...new URL(url).searchParams] : [];
+  return [...values, ...params.filter(([name]) => /key|token|secret|sig|auth/i.test(name)).map(([, v]) => v)];
+}
+
+/** Sends JSON with a hard timeout covering headers and body. */
+async function request(
+  url: string,
+  headers: Record<string, string>,
+  init: { method: string; body?: string },
   signal?: AbortSignal,
 ): Promise<HttpResponse> {
   const controller = new AbortController();
@@ -23,16 +46,16 @@ export async function postJson(
   const timer = setTimeout(abort, REQUEST_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify(payload),
+      ...init,
+      headers: { ...headers, ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       signal: controller.signal,
       credentials: 'omit',
       cache: 'no-store',
       // Following a redirect could forward the key header to another origin.
       redirect: 'error',
     });
-    return { status: res.status, ok: res.ok, headers: res.headers, body: await res.text() };
+    const body = await res.text();
+    return { status: res.status, ok: res.ok, headers: res.headers, body, secrets: secretsOf(url, headers) };
   } catch {
     throw new ProviderError(controller.signal.aborted ? 'timeout' : 'network');
   } finally {
@@ -57,14 +80,16 @@ function retryAfterMs(res: HttpResponse): number | undefined {
 export function assertOk(res: HttpResponse): void {
   if (res.ok) return;
   const { status } = res;
-  if (status === 429) throw new ProviderError('rateLimited', status, retryAfterMs(res));
+  const detail = errorDetail(res.body, res.secrets);
+  const fail = (code: ErrorCode, retryAfter?: number) => new ProviderError(code, status, retryAfter, detail);
+  if (status === 429) throw fail('rateLimited', retryAfterMs(res));
   // Gemini answers an invalid key with 400 INVALID_ARGUMENT rather than 401.
   if (status === 401 || status === 403 || (status === 400 && /API_KEY_INVALID|API key not valid/i.test(res.body))) {
-    throw new ProviderError('authFailed', status);
+    throw fail('authFailed');
   }
-  if (status === 408 || status === 504) throw new ProviderError('timeout', status);
-  if (status >= 500) throw new ProviderError('server', status);
-  throw new ProviderError('http', status);
+  if (status === 408 || status === 504) throw fail('timeout');
+  if (status >= 500) throw fail('server');
+  throw fail('http');
 }
 
 export function parseBody(res: HttpResponse): unknown {

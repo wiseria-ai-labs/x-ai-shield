@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configProblem, originPattern } from '../src/providers/config';
 import { PROVIDER_META } from '../src/providers/meta';
-import { chatCompletionsUrl } from '../src/providers/openai';
+import { chatCompletionsUrl, modelsUrl } from '../src/providers/openai';
+import type { ProviderError } from '../src/providers/errors';
 import { cleanReason, parseReply, parseResults } from '../src/providers/parse';
 import { createProvider } from '../src/providers/registry';
+import type { ProviderConfig } from '../src/shared/types';
 import { post, result } from './helpers';
 
 const KEY = 'sk-secret-123';
@@ -110,7 +112,81 @@ describe('OpenAI-compatible', () => {
     ['https://openrouter.ai/api/v1/', 'https://openrouter.ai/api/v1/chat/completions'],
     ['http://localhost:11434/v1', 'http://localhost:11434/v1/chat/completions'],
     ['https://x.test/v1/chat/completions', 'https://x.test/v1/chat/completions'],
+    ['https://x.test/chat/completions', 'https://x.test/chat/completions'],
+    ['https://x.test/v1?api-version=1', 'https://x.test/v1/chat/completions?api-version=1'],
   ])('resolves %s', (base, full) => expect(chatCompletionsUrl(base)).toBe(full));
+
+  it.each([
+    ['https://api.deepseek.com', 'https://api.deepseek.com/v1/models'],
+    ['http://localhost:11434/', 'http://localhost:11434/v1/models'],
+    ['https://openrouter.ai/api/v1/', 'https://openrouter.ai/api/v1/models'],
+    ['https://opencode.ai/inference/go/openai/v1/chat/completions', 'https://opencode.ai/inference/go/openai/v1/models'],
+    ['https://x.test/chat/completions/', 'https://x.test/models'],
+    ['https://x.test/v1/chat/completions?api-version=1#top', 'https://x.test/v1/models?api-version=1'],
+  ])('finds the models of %s', (base, full) => expect(modelsUrl(base)).toBe(full));
+
+  describe('custom headers', () => {
+    const headers = [{ name: 'X-Team', value: 'shield-team' }, { name: 'authorization', value: 'Basic abc' }];
+    const provider = (over: Partial<ProviderConfig> = {}) =>
+      createProvider('openai_compatible', { baseUrl: 'https://o.test/v1', apiKey: KEY, model: 'm', headers, ...over });
+
+    it('go out with diagnoses, connection tests and the model list', async () => {
+      const f = mockFetch({ body: chatReply(JSON.stringify(local)) }, { body: chatReply(JSON.stringify(local)) }, { body: { data: [] } });
+      await provider().diagnoseBatch(posts);
+      await provider().testConnection();
+      await provider().listModels!();
+      for (const i of [0, 1, 2]) {
+        expect(f.fn.mock.calls[i]![1].headers).toEqual({
+          'X-Team': 'shield-team',
+          Authorization: `Bearer ${KEY}`,
+          ...(i < 2 ? { 'Content-Type': 'application/json' } : {}),
+        });
+      }
+      expect(f.fn.mock.calls[2]).toEqual(['https://o.test/v1/models', expect.objectContaining({ method: 'GET', redirect: 'error', credentials: 'omit' })]);
+    });
+
+    it('may authenticate when there is no key', async () => {
+      const f = mockFetch({ body: { data: [] } });
+      await provider({ apiKey: '' }).listModels!();
+      expect(f.fn.mock.calls[0]![1].headers).toEqual({ 'X-Team': 'shield-team', authorization: 'Basic abc' });
+    });
+
+    it('are never added because of the host', async () => {
+      const f = mockFetch({ body: chatReply(JSON.stringify(local)) });
+      await provider({ baseUrl: 'https://opencode.ai/inference/go/openai/v1', headers: [] }).diagnoseBatch(posts);
+      expect(Object.keys(f.call().headers).sort()).toEqual(['Authorization', 'Content-Type']);
+    });
+
+    it('are redacted from error messages', async () => {
+      mockFetch({ status: 402, body: { error: { message: `shield-team has no balance, key ${KEY}` } } });
+      await expect(provider().diagnoseBatch(posts)).rejects.toMatchObject({
+        code: 'http', status: 402, detail: '[redacted] has no balance, key [redacted]', summary: 'HTTP 402 · [redacted] has no balance, key [redacted]',
+      });
+    });
+  });
+
+  it.each<[string, object]>([
+    ['parts', { content: [{ type: 'thinking', text: '{"results":[]}' }, null, '', { type: 'text', text: JSON.stringify(local) }] }],
+    ['string parts', { content: [JSON.stringify(local)] }],
+    ['inline thoughts', { content: `<think>{"results": maybe}</think>\n${JSON.stringify(local)}` }],
+    ['a finished answer filed as reasoning', { content: '', reasoning_content: `So: ${JSON.stringify(local)}` }],
+  ])('reads %s', async (_, message) => {
+    mockFetch({ body: { choices: [{ finish_reason: 'stop', message }] } });
+    expect(await openai().diagnoseBatch(posts)).toEqual(good.results);
+  });
+
+  it.each<[string, object, string | undefined]>([
+    ['reasoning that was cut short', { choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: JSON.stringify(local) } }] }, 'finish_reason: length'],
+    ['a refusal', { choices: [{ message: { content: null, refusal: 'I cannot do that' } }] }, 'I cannot do that'],
+    ['an error sent as HTTP 200', { error: { message: 'Provider down', code: 502 } }, 'Provider down'],
+    ['an odd content type', { choices: [{ message: { content: { a: 1 } } }] }, undefined],
+    ['no choices', { choices: [] }, undefined],
+  ])('explains %s', async (_, body, detail) => {
+    mockFetch({ body });
+    const error = await openai().diagnoseBatch(posts).catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'invalidResponse' });
+    expect((error as ProviderError).detail).toBe(detail);
+  });
 
   it('drops parameters a model rejects, once each, and remembers', async () => {
     const f = mockFetch(
@@ -203,12 +279,66 @@ describe('failures', () => {
   });
   afterEach(() => void vi.useRealTimers());
 
-  it('reports a connection test without leaking the server reply', async () => {
+  it('times out while the body is still arriving', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', async (_: string, init: RequestInit) => ({
+      status: 200,
+      ok: true,
+      text: () => new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(new Error('aborted')))),
+    }));
+    const pending = expect(openai().diagnoseBatch(posts)).rejects.toMatchObject({ code: 'timeout' });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await pending;
+  });
+
+  it('reports a connection test without leaking the key', async () => {
     mockFetch({ status: 401, body: `Incorrect API key provided: ${KEY}` }, { body: { results: [result('1', 5)] } });
     const bad = await custom().testConnection();
-    expect(bad).toMatchObject({ ok: false, errorCode: 'authFailed', errorMessage: 'HTTP 401' });
+    expect(bad).toMatchObject({ ok: false, errorCode: 'authFailed', errorMessage: 'HTTP 401 · Incorrect API key provided: [redacted]' });
     expect(JSON.stringify(bad)).not.toContain(KEY);
     expect(await custom().testConnection()).toMatchObject({ ok: true });
+  });
+});
+
+describe('listModels', () => {
+  it.each<[string, unknown, string[]]>([
+    ['data', { object: 'list', data: [{ id: 'b' }, { id: 'a' }, { id: 'b' }, { id: ' ' }, { id: 5 }, null] }, ['a', 'b']],
+    ['models', { models: [{ name: 'llama3:8b' }] }, ['llama3:8b']],
+    ['strings', ['b', 'a'], ['a', 'b']],
+    ['strings in data', { data: ['a'] }, ['a']],
+    ['nothing', { data: [] }, []],
+  ])('reads %s', async (_, body, ids) => {
+    mockFetch({ body });
+    expect(await openai().listModels!()).toEqual(ids);
+  });
+
+  it('caps the list', async () => {
+    mockFetch({ body: { data: Array.from({ length: 2000 }, (_, i) => ({ id: `m${i}` })) } });
+    expect(await openai().listModels!()).toHaveLength(500);
+  });
+
+  it('asks Gemini with its own header and keeps models that generate text', async () => {
+    const f = mockFetch({
+      body: {
+        models: [
+          { name: 'models/gemini-b', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/embedding', supportedGenerationMethods: ['embedContent'] },
+          { name: 'models/gemini-a' },
+        ],
+      },
+    });
+    expect(await gemini().listModels!()).toEqual(['gemini-a', 'gemini-b']);
+    const [url, init] = f.fn.mock.calls[0]!;
+    expect(url).toBe('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000');
+    expect(init.headers).toEqual({ 'x-goog-api-key': KEY });
+  });
+
+  it('reports failures', async () => {
+    mockFetch({ status: 404, body: { detail: 'Not Found' } }, { body: { error: 'nope' } }, { body: '<html>' });
+    await expect(openai().listModels!()).rejects.toMatchObject({ code: 'http', summary: 'HTTP 404 · Not Found' });
+    await expect(openai().listModels!()).rejects.toMatchObject({ code: 'invalidResponse', detail: 'nope' });
+    await expect(openai().listModels!()).rejects.toMatchObject({ code: 'invalidResponse' });
+    expect(custom().listModels).toBeUndefined();
   });
 });
 
