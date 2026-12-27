@@ -1,4 +1,4 @@
-# X AI Shield v0.1.0 UI 文案表（UI Copy）
+# X AI Shield v0.1.1 UI 文案表（UI Copy）
 
 > **文案原则**：极简、克制、无解释性段落；中文（`zh`）为主语言，英文（`en`）为备用语言；占位符使用 `{var}` 语法。
 
@@ -60,8 +60,22 @@
 | `provider.apiKeyShow` | 显示 | Show |
 | `provider.apiKeyHide` | 隐藏 | Hide |
 | `provider.model` | 模型名称 | Model |
-| `provider.modelPlaceholder.openai` | 例如 gpt-4o-mini | e.g. gpt-4o-mini |
+| `provider.modelPlaceholder.openai` | 例如 deepseek-v4.1-flash-fast | e.g. deepseek-v4.1-flash-fast |
 | `provider.modelPlaceholder.custom` | 可选 | Optional |
+| `provider.models` | 模型列表 | Model list |
+| `provider.fetchModels` | 探测模型 | Fetch models |
+| `provider.fetchingModels` | 探测中… | Fetching… |
+| `provider.modelCount` | {count} 个模型 | {count} models |
+| `provider.fetchModelsFail` | 探测失败：{error} | Failed: {error} |
+| `provider.preset` | 预设 | Preset |
+| `provider.preset.openCodeGo` | OpenCode Go | OpenCode Go |
+| `provider.headers` | 自定义请求头 | Custom headers |
+| `provider.headers.name` | 名称 | Name |
+| `provider.headers.value` | 值 | Value |
+| `provider.headers.issue.name` | 请求头名称无效：{name} | Invalid header name: {name} |
+| `provider.headers.issue.value` | 请求头值无效：{name} | Invalid header value: {name} |
+| `provider.headers.issue.reserved` | 不可自定义：{name} | Header not allowed: {name} |
+| `provider.headers.issue.duplicate` | 请求头重复：{name} | Duplicate header: {name} |
 | `provider.testConnection` | 测试连接 | Test connection |
 | `provider.testing` | 测试中… | Testing… |
 | `provider.testOk` | 连接成功 · {ms}ms | Connected · {ms}ms |
@@ -189,3 +203,6 @@
 | `error.network` | 网络连接失败 | Network error |
 | `error.invalidResponse` | 模型返回格式异常 | Invalid response |
 | `error.customUrlRequired` | 请填写接口 URL | Endpoint URL required |
+| `error.invalidHeader` | 自定义请求头无效 | Invalid custom header |
+
+接口返回的原因附在错误文案之后，以 ` · ` 分隔，例如：`请求被拒绝 · HTTP 402 · Insufficient balance`。

@@ -10,6 +10,19 @@
 
 然后在扩展「设置」中填写 API Key，点「测试连接」和「保存」，并刷新已打开的 X 页面。
 
+### OpenAI 兼容接口
+
+- **Base URL**：可填域名、`…/v1` 或完整的 `…/chat/completions`；查询参数会保留。
+- **自定义请求头**：随诊断、测试连接和模型探测一起发送，不会按域名自动添加。
+- **优先级**：`Content-Type` 固定；填写了 API Key 时使用 `Authorization: Bearer <API Key>`，忽略自定义的 `Authorization`；API Key 为空时才使用后者。
+- **不可自定义**：`Content-Type`、`Content-Length`、`Host`、`Cookie`、`Connection`、`Origin`、`Referer`、`Proxy-*`、`Sec-*`、`Access-Control-*` 等由浏览器控制的请求头（完整列表见 `src/providers/headers.ts`）。
+- **预设 OpenCode Go**：填入订阅接口地址、模型和新生成的 `x-opencode-session`；不改动 API Key，点「保存」后生效。
+- **探测模型**：读取接口的 `/models`（Gemini 同样支持），从输入框右侧的下拉列表中选择。
+
+### 错误详情
+
+接口返回的错误原因显示在测试结果、Popup 和页内「诊断失败」的悬停提示中，例如 `HTTP 402 · Insufficient balance`。显示前会遮盖密钥、自定义请求头的值和疑似凭据，并截断至 180 字。Popup 保留最近一次失败，直到请求成功或更换接口配置。
+
 ## 构建
 
 需要 Node.js 22+。
@@ -18,7 +31,7 @@
 npm ci
 npm test         # 单元测试
 npm run build    # 类型检查 + 构建 dist/ + 校验 manifest 引用
-npm run e2e      # 可选：在 Chromium 中加载 dist/，使用本地模拟的 X 页面和模型接口
+npm run e2e      # 可选：在 Chromium 中加载 dist/，使用本地模拟的 X 页面和模型接口（两组并行）
 ```
 
 `npm run e2e` 加载的是 `dist/` 的临时副本，仅多授权了 `localhost`。它使用 Playwright 下载的 Chromium，或通过 `CHROMIUM=/path/to/chrome` 指定。`node scripts/gen-icons.mjs` 从 `assets/icon.svg` 重新生成图标。
@@ -46,8 +59,8 @@ X 页面 ── content.js ──消息── background.js ── 模型接口
 
 - `storage`：保存设置、名单与缓存。
 - `x.com`、`twitter.com`：页内标记。`generativelanguage.googleapis.com`：默认的 Gemini 接口。
-- 其他接口域名在点击「保存」或「测试连接」时单独申请；拒绝授权则不保存。授权被撤销后不再发送请求，Popup 显示「未授权访问该域名」。
-- API Key 只存于 `chrome.storage.local`，内容脚本无权读取，只发往所配置的 Base URL；除本机地址外必须为 HTTPS。
+- 其他接口域名在点击「保存」「测试连接」或「探测模型」时单独申请；拒绝授权则不保存。授权被撤销后不再发送请求，Popup 显示「未授权访问该域名」。
+- API Key 与自定义请求头只存于 `chrome.storage.local`，内容脚本无权读取，只发往所配置的 Base URL；除本机地址外必须为 HTTPS。
 - 被诊断的推文正文、作者与上下文会发送给所配置的模型服务。
 
 ## Deviations
@@ -69,6 +82,7 @@ X 页面 ── content.js ──消息── background.js ── 模型接口
 | `hide` / `fold` 作用于全部推文 | 详情页的主推文只标记 | 否则主动打开的推文会是空白 |
 | 屏蔽账号的浮层含「重新诊断」 | 不显示 | 屏蔽列表优先级更高，重判不会改变结果 |
 | 界面语言未定义 | 跟随「理由语言」 | 避免中英混排 |
+| OpenAI 兼容接口默认无模型 | 默认 `deepseek-v4.1-flash-fast` | v0.1.1 要求；已保存的模型不变 |
 | `UI_COPY.md` | 新增 4 条错误文案（服务异常、请求被拒、缺少模型名、未授权域名） | 对应的失败没有现成文案 |
 
 折叠条额外显示 `@handle`，以明确「屏蔽账号」的对象。连续 3 批失败（任何原因）会暂停自动扫描 30 秒。
