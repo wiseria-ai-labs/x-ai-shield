@@ -19,6 +19,7 @@ const service = new ShieldService({
       }
     });
   },
+  hasAccess: (origin) => chrome.permissions.contains({ origins: [origin] }),
   onBusy: (busy) => {
     // Any API call resets the 30 s idle timer, so retries outlive a quiet page.
     if (busy) keepAlive ??= setInterval(() => void chrome.runtime.getPlatformInfo(), 20_000);
@@ -28,6 +29,9 @@ const service = new ShieldService({
     }
   },
 });
+
+chrome.permissions.onAdded.addListener(() => void service.permissionsChanged());
+chrome.permissions.onRemoved.addListener(() => void service.permissionsChanged());
 
 function senderKind(sender: chrome.runtime.MessageSender): 'page' | 'content' | null {
   if (sender.id !== chrome.runtime.id) return null;

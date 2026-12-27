@@ -12,20 +12,29 @@ describe('ShieldService', () => {
   beforeEach(() => void vi.useFakeTimers({ now: new Date(2026, 11, 27, 12) }));
   afterEach(() => void vi.useRealTimers());
 
-  function setup({ kv = new MemoryKV(), apiKey = 'k', reply = all(88) }: { kv?: MemoryKV; apiKey?: string; reply?: Reply } = {}) {
+  interface Options {
+    kv?: MemoryKV;
+    apiKey?: string;
+    reply?: Reply;
+    hasAccess?: (origin: string) => Promise<boolean>;
+    sleep?: () => Promise<void>;
+  }
+  function setup({ kv = new MemoryKV(), apiKey = 'k', reply = all(88), hasAccess, sleep }: Options = {}) {
     if (!kv.data.has('settings')) kv.data.set('settings', JSON.stringify({ providers: { gemini: { apiKey } } }));
-    const provider = { reply, batches: [] as string[][] };
+    const provider = { reply, batches: [] as string[][], keys: [] as string[] };
     const pushes: TabPush[] = [];
     const onBusy = vi.fn();
     const service = new ShieldService({
       kv,
       push: (m) => void pushes.push(m),
       onBusy,
-      sleep: async () => undefined,
-      createProvider: (id) => ({
+      sleep: sleep ?? (async () => undefined),
+      hasAccess,
+      createProvider: (id, config) => ({
         id,
         diagnoseBatch: async (posts) => {
           provider.batches.push(posts.map((p) => p.postId));
+          provider.keys.push(config.apiKey);
           return provider.reply(posts);
         },
         testConnection: async () => ({ ok: true, latencyMs: 1 }),
@@ -198,6 +207,178 @@ describe('ShieldService', () => {
     await s.settle();
     expect(JSON.stringify([view, s.pushes])).not.toMatch(/sk-secret|apiKey|baseUrl/);
     expect(s.pushes.at(-2)).toMatchObject({ type: 'push:view', view: { threshold: 60, blocklist: ['x'] } });
+  });
+
+  describe('host permission', () => {
+    const custom = { activeProvider: 'custom_api', providers: { custom_api: { baseUrl: 'https://api.test/v1', apiKey: '', model: '' } } };
+
+    it('is checked before any request, and reported as such', async () => {
+      let granted = false;
+      const hasAccess = vi.fn(async (origin: string) => granted || !origin.includes('api.test'));
+      const s = setup({ hasAccess });
+      await s.set(custom);
+      expect(hasAccess).toHaveBeenLastCalledWith('https://api.test/*');
+      expect((await s.dashboard()).problem).toBe('permission');
+      for (const flags of [{}, { manual: true }]) {
+        expect((await s.scan(req('1', {}, flags)))[0]).toEqual({ postId: '1', status: 'error', code: 'permission' });
+      }
+      expect(await s.service.handlePage({ type: 'page:testProvider', providerId: 'custom_api', config: custom.providers.custom_api }))
+        .toMatchObject({ ok: false, errorCode: 'permission' });
+      expect((await setup({ kv: s.kv, hasAccess }).dashboard()).problem).toBe('permission');
+
+      granted = true;
+      s.pushes.length = 0;
+      await s.service.permissionsChanged();
+      expect(s.pushes).toEqual([expect.objectContaining({ type: 'push:view' })]);
+      expect((await s.dashboard()).problem).toBeUndefined();
+      expect((await s.scan(req('1')))[0]!.status).toBe('pending');
+      expect(s.provider.batches).toEqual([]);
+    });
+
+    it('revoked while posts are queued stops the request without a cooldown', async () => {
+      let granted = true;
+      const s = setup({ hasAccess: async () => granted });
+      await s.scan(req('1'));
+      granted = false;
+      await s.settle();
+      expect(s.provider.batches).toEqual([]);
+      expect(s.results()).toEqual([{ postId: '1', status: 'error', code: 'permission' }]);
+      granted = true;
+      await s.service.permissionsChanged();
+      expect((await s.dashboard()).problem).toBeUndefined();
+    });
+  });
+
+  describe('switching off', () => {
+    /** Two batches in flight that only answer on demand, with more waiting behind them. */
+    async function backlog(over: Options = {}) {
+      const answers: (() => void)[] = [];
+      const s = setup({ reply: (posts) => new Promise((r) => answers.push(() => r(all(88)(posts) as DiagnosisResult[]))), ...over });
+      await s.scan(...Array.from({ length: 20 }, (_, i) => req(String(i))));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(s.provider.batches).toHaveLength(2);
+      return { ...s, answer: () => answers.splice(0).forEach((f) => f()) };
+    }
+    const cancelled = (items: ScanItem[]) => items.filter((i) => i.status === 'cancelled').length;
+
+    it.each(['enabled', 'autoScan'] as const)('%s drops the queue', async (key) => {
+      const s = await backlog();
+      const sent = s.provider.batches.flat().length;
+      await s.set({ [key]: false });
+      expect(cancelled(s.results())).toBe(20 - sent);
+      s.answer();
+      await s.settle();
+      expect(s.provider.batches).toHaveLength(2);
+      expect(s.results()).toHaveLength(20);
+      expect(s.onBusy).toHaveBeenLastCalledWith(false);
+
+      await s.set({ [key]: true });
+      expect((await s.scan(req('19', { authorHandle: 'bob' })))[0]!.status).toBe('pending');
+    });
+
+    it('autoScan spares a queued click, enabled does not', async () => {
+      for (const [key, batches] of [['autoScan', 3], ['enabled', 2]] as const) {
+        const s = await backlog();
+        await s.scan(req('clicked', {}, { manual: true }));
+        await s.set({ [key]: false });
+        s.answer();
+        await s.settle();
+        expect(s.provider.batches).toHaveLength(batches);
+      }
+    });
+
+    it('stops the retries of a batch in flight', async () => {
+      let wake!: () => void;
+      const s = setup({
+        reply: () => {
+          throw new ProviderError('network');
+        },
+        sleep: () => new Promise((r) => (wake = r)),
+      });
+      await s.scan(req('1'));
+      await s.settle();
+      await s.set({ autoScan: false });
+      wake();
+      await s.settle();
+      expect(s.provider.batches).toHaveLength(1);
+      expect(s.results()).toEqual([{ postId: '1', status: 'cancelled' }]);
+      expect(await s.scan(req('2'))).toEqual([{ postId: '2', status: 'cancelled' }]);
+    });
+  });
+
+  it.each([
+    ['authFailed', 401],
+    ['rateLimited', 429],
+  ] as const)('a late %s from the previous key does not touch the new one', async (code, status) => {
+    let fail!: () => void;
+    const s = setup({ apiKey: 'old', reply: () => new Promise((_, reject) => (fail = () => reject(new ProviderError(code, status, 60_000)))) });
+    await s.scan(req('1'));
+    await s.settle();
+    s.provider.reply = all(12);
+    await s.set({ providers: { gemini: { baseUrl: 'https://g.test', apiKey: 'new', model: 'm' } } });
+    fail();
+    await s.settle();
+    expect((await s.dashboard()).problem).toBeUndefined();
+    expect(s.provider.keys).toEqual(['old', 'new']);
+    expect(s.results()).toEqual([expect.objectContaining({ postId: '1', status: 'result' })]);
+  });
+
+  it('a late success with the previous key does not vouch for the new one', async () => {
+    const answers: { ok(): void; fail(): void }[] = [];
+    const s = setup({
+      reply: (posts) =>
+        new Promise((resolve, reject) =>
+          answers.push({ ok: () => resolve(all(5)(posts)), fail: () => reject(new ProviderError('authFailed', 401)) }),
+        ),
+    });
+    await s.scan(req('1'));
+    await s.settle();
+    await s.set({ providers: { gemini: { baseUrl: 'https://g.test', apiKey: 'bad', model: 'm' } } });
+    await s.scan(req('2'));
+    await s.settle();
+    answers[1]!.fail();
+    await s.settle();
+    answers[0]!.ok();
+    await s.settle();
+    expect((await s.dashboard()).problem).toBe('authFailed');
+  });
+
+  it('marks only failures that reached the provider as attempts', async () => {
+    const s = setup({
+      reply: () => {
+        throw new ProviderError('authFailed', 401);
+      },
+    });
+    await s.scan(...Array.from({ length: 20 }, (_, i) => req(String(i))));
+    await s.settle();
+    const attempted = s.results().filter((i) => i.status === 'error' && i.attempted);
+    expect(attempted).toHaveLength(s.provider.batches.flat().length);
+    expect(attempted.length).toBeLessThan(20);
+    expect((await s.scan(req('x')))[0]).not.toHaveProperty('attempted');
+  });
+
+  it('tells open pages when repeat-offender rules are relaxed', async () => {
+    const s = setup();
+    const resets = async (patch: Partial<Settings>) => {
+      s.pushes.length = 0;
+      await s.set(patch);
+      return s.pushes.filter((p) => p.type === 'push:accountReset');
+    };
+    expect(await resets({ escalationThreshold: 5 })).toEqual([{ type: 'push:accountReset' }]);
+    expect(await resets({ escalationThreshold: 3 })).toEqual([]);
+    expect(await resets({ threshold: 60 })).toEqual([]);
+    expect(await resets({ escalationEnabled: false })).toEqual([{ type: 'push:accountReset' }]);
+  });
+
+  it('retries failed storage writes by itself', async () => {
+    const s = setup();
+    await s.scan(req('1'));
+    s.kv.failing = true;
+    await s.settle();
+    expect([...s.kv.data.keys()]).toEqual(['settings']);
+    s.kv.failing = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect([...s.kv.data.keys()].sort()).toEqual(['accountStats', 'dailyStats', 'pc:1', 'settings']);
   });
 
   it('clears the cache', async () => {

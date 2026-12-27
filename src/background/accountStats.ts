@@ -82,7 +82,12 @@ export class AccountStats {
   async flush(): Promise<void> {
     if (!this.dirty) return;
     this.dirty = false;
-    await this.kv.set({ [KEY]: Object.fromEntries([...this.accounts].map(([h, hits]) => [h, { hits }])) });
+    try {
+      await this.kv.set({ [KEY]: Object.fromEntries([...this.accounts].map(([h, hits]) => [h, { hits }])) });
+    } catch (e) {
+      this.dirty = true;
+      throw e;
+    }
   }
 
   private live(hits: Hit[]): Hit[] {

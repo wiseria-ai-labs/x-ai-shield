@@ -1,6 +1,6 @@
 import { runStage1 } from '../engine/stage1';
-import { configProblem } from '../providers/config';
-import { ProviderError, toProviderError } from '../providers/errors';
+import { configProblem, originPattern } from '../providers/config';
+import { type ProviderError, toProviderError } from '../providers/errors';
 import { createProvider } from '../providers/registry';
 import { normalizeHandle } from '../shared/handles';
 import type { ContentMessage, PageMessage, TabPush } from '../shared/messages';
@@ -33,6 +33,7 @@ const MAX_COOLDOWN_MS = 5 * 60_000;
 /** Consecutive failed batches before auto-scan pauses. */
 const FAILURE_LIMIT = 3;
 const FLUSH_DELAY_MS = 1000;
+const MAX_FLUSH_DELAY_MS = 60_000;
 
 /** Why automatic Stage 2 calls are paused. Persisted so it survives worker restarts. */
 interface Status {
@@ -49,6 +50,8 @@ export interface ServiceDeps {
   push(message: TabPush): void;
   /** Called with true while classifier work is outstanding. */
   onBusy?(busy: boolean): void;
+  /** Whether the user has granted access to a host (chrome.permissions match pattern). */
+  hasAccess?(origin: string): Promise<boolean>;
   createProvider?(id: string, config: ProviderConfig): DiagnosisProvider;
   now?(): number;
   sleep?(ms: number): Promise<void>;
@@ -60,12 +63,15 @@ export class ShieldService {
   private lists: Lists = { whitelist: [], blocklist: [] };
   private status: Status = { ...CLEAR };
   private failures = 0;
+  /** The active provider's host is not granted; a request would only fail as a network error. */
+  private accessDenied = false;
   private readonly cache: PostCache;
   private readonly accounts: AccountStats;
   private readonly stats: DailyStats;
   private readonly queue: BatchQueue<PostInput>;
   private provider: { key: string; instance: DiagnosisProvider } | undefined;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private flushFailures = 0;
   private readonly now: () => number;
   readonly ready: Promise<void>;
 
@@ -74,7 +80,7 @@ export class ShieldService {
     this.cache = new PostCache(deps.kv, this.now);
     this.accounts = new AccountStats(deps.kv, this.now);
     this.stats = new DailyStats(deps.kv, this.now);
-    this.queue = new BatchQueue<PostInput>({ run: (batch) => this.classify(batch) });
+    this.queue = new BatchQueue<PostInput>({ run: (batch, urgent) => this.classify(batch, urgent) });
     this.ready = this.load();
   }
 
@@ -86,6 +92,7 @@ export class ShieldService {
     this.cache.load(stored);
     this.accounts.load(stored);
     this.stats.load(stored);
+    await this.refreshAccess();
   }
 
   async handleContent(message: ContentMessage): Promise<unknown> {
@@ -119,12 +126,14 @@ export class ShieldService {
         await this.account(message.action, message.handle);
         break;
       case 'page:clearCache':
-        await this.cache.clear();
+        // Memory is cleared either way; a failed removal is retried with the next flush.
+        await this.cache.clear().catch(() => this.retryFlush());
         this.deps.push({ type: 'push:cacheCleared' });
         break;
       case 'page:testProvider': {
         const problem = configProblem(message.providerId, message.config);
         if (problem) return { ok: false, latencyMs: 0, errorCode: problem };
+        if (!(await this.hasAccess(message.config))) return { ok: false, latencyMs: 0, errorCode: 'permission' };
         return this.makeProvider(message.providerId, message.config).testConnection();
       }
     }
@@ -166,6 +175,8 @@ export class ShieldService {
         return { postId, status: 'result', record: outcome.record };
       case 'classify': {
         const urgent = !!(req.manual || req.force);
+        // Sent just before the page learned that auto-scan is off.
+        if (!urgent && !this.settings.autoScan) return { postId, status: 'cancelled' };
         const problem = urgent ? this.configProblem() : this.problem();
         if (problem) return { postId, status: 'error', code: problem };
         const hints = [...new Set([...(post.localHints ?? []), ...outcome.hints])];
@@ -190,38 +201,69 @@ export class ShieldService {
 
   // Stage 2
 
-  private async classify(batch: PostInput[]): Promise<void> {
-    // The provider can change while a batch is queued; use one consistent snapshot.
+  private async classify(batch: PostInput[], urgent: boolean): Promise<void> {
+    const wanted = () => this.settings.enabled && (urgent || this.settings.autoScan);
+    let items: ScanItem[] | undefined;
+    // No outcome means the provider was replaced or scanning switched off meanwhile.
+    while (!items) {
+      items = wanted()
+        ? await this.attempt(batch, urgent, wanted)
+        : batch.map(({ postId }) => ({ postId, status: 'cancelled' }));
+    }
+    this.deps.push({ type: 'push:results', items });
+    await this.flush();
+    // The queue marks this batch finished only after we return.
+    setTimeout(() => this.releaseIfIdle(), 0);
+  }
+
+  /** One provider's answer for a batch, or undefined when its failure no longer matters. */
+  private async attempt(batch: PostInput[], urgent: boolean, wanted: () => boolean): Promise<ScanItem[] | undefined> {
+    // Settings can change at any await; use one consistent snapshot.
     const { activeProvider, reasonLang } = this.settings;
     const model = this.settings.providers[activeProvider]?.model || undefined;
+    const key = this.providerKey();
+    const current = () => key === this.providerKey();
+
+    await this.refreshAccess();
+    if (!current()) return undefined;
+    const problem = urgent ? this.configProblem() : this.problem();
+    if (problem) return batch.map(({ postId }) => ({ postId, status: 'error', code: problem }));
+
     let results: DiagnosisResult[] = [];
     let failure: ErrorCode = 'invalidResponse';
     try {
-      const problem = this.configProblem();
-      if (problem) throw new ProviderError(problem);
       const provider = this.activeProvider();
-      results = await withRetry(() => provider.diagnoseBatch(batch, { language: reasonLang }), this.deps.sleep);
-      this.failures = 0;
-      this.setStatus(CLEAR);
+      results = await withRetry(
+        () => provider.diagnoseBatch(batch, { language: reasonLang }),
+        this.deps.sleep,
+        () => !current() || !wanted(),
+      );
+      if (current()) {
+        this.failures = 0;
+        this.setStatus(CLEAR);
+      }
     } catch (e) {
+      // A replaced provider or key says nothing about the one now in use.
+      if (!current()) return undefined;
       const error = toProviderError(e);
       failure = error.code;
       this.onFailure(error);
+      if (!wanted()) return undefined;
     }
 
     const byId = new Map(results.map((r) => [r.postId, r]));
-    const items = batch.map((post): ScanItem => {
+    return batch.map((post): ScanItem => {
       const result = byId.get(post.postId);
-      if (!result) return { postId: post.postId, status: 'error', code: failure };
+      if (!result) return { postId: post.postId, status: 'error', code: failure, attempted: true };
       const { score, verdict, reason, signals } = result;
       const record: DiagnosisRecord = { score, verdict, reason, signals, source: activeProvider, model };
       this.commit(post, record);
       return { postId: post.postId, status: 'result', record };
     });
-    this.deps.push({ type: 'push:results', items });
-    await this.flush();
-    // The queue marks this batch finished only after we return.
-    setTimeout(() => this.queue.idle && this.deps.onBusy?.(false), 0);
+  }
+
+  private releaseIfIdle(): void {
+    if (this.queue.idle) this.deps.onBusy?.(false);
   }
 
   private onFailure(error: ProviderError): void {
@@ -235,7 +277,7 @@ export class ShieldService {
     }
     const paused = this.problem();
     if (!paused) return;
-    const dropped = this.queue.drainWaiting();
+    const dropped = this.queue.drain();
     if (dropped.length) {
       this.deps.push({
         type: 'push:results',
@@ -248,12 +290,33 @@ export class ShieldService {
     const same = (Object.keys(next) as (keyof Status)[]).every((k) => this.status[k] === next[k]);
     if (same) return;
     this.status = { ...next };
-    void this.deps.kv.set({ status: this.status });
+    this.deps.kv.set({ status: this.status }).catch(() => undefined);
   }
 
   private configProblem(): ErrorCode | null {
     const { activeProvider, providers } = this.settings;
-    return configProblem(activeProvider, providers[activeProvider]!);
+    return configProblem(activeProvider, providers[activeProvider]!) ?? (this.accessDenied ? 'permission' : null);
+  }
+
+  private async hasAccess({ baseUrl }: ProviderConfig): Promise<boolean> {
+    if (!this.deps.hasAccess || !URL.canParse(baseUrl)) return true;
+    // If the check itself fails, let the request tell.
+    return this.deps.hasAccess(originPattern(baseUrl)).catch(() => true);
+  }
+
+  private async refreshAccess(): Promise<void> {
+    const key = this.providerKey();
+    const granted = await this.hasAccess(this.settings.providers[this.settings.activeProvider]!);
+    if (key === this.providerKey()) this.accessDenied = !granted;
+  }
+
+  /** Host access was granted or revoked, possibly from chrome://extensions. */
+  async permissionsChanged(): Promise<void> {
+    await this.ready;
+    const before = this.accessDenied;
+    await this.refreshAccess();
+    // A view push also makes pages retry what they had given up on.
+    if (before !== this.accessDenied) this.pushView();
   }
 
   /** Anything that should keep auto-scan from calling the provider right now. */
@@ -269,10 +332,16 @@ export class ShieldService {
     return (this.deps.createProvider ?? createProvider)(id, config);
   }
 
+  /** Changes whenever requests would go somewhere else or carry another key. */
+  private providerKey(): string {
+    const { activeProvider, providers } = this.settings;
+    return JSON.stringify([activeProvider, providers[activeProvider]]);
+  }
+
   private activeProvider(): DiagnosisProvider {
     const id = this.settings.activeProvider;
     const config = this.settings.providers[id]!;
-    const key = JSON.stringify([id, config]);
+    const key = this.providerKey();
     if (this.provider?.key !== key) this.provider = { key, instance: this.makeProvider(id, config) };
     return this.provider.instance;
   }
@@ -290,8 +359,27 @@ export class ShieldService {
       this.failures = 0;
       this.setStatus(CLEAR);
     }
-    await this.deps.kv.set({ settings: this.settings });
+    const { enabled, autoScan, escalationEnabled, escalationThreshold } = this.settings;
+    // Off also covers clicks still queued; auto-scan off leaves those alone.
+    const cancelled = enabled && autoScan ? [] : this.queue.drain(!enabled);
+    this.releaseIfIdle();
+    if (patch.providers || patch.activeProvider) await this.refreshAccess();
+
     this.pushView();
+    if (cancelled.length) {
+      this.deps.push({
+        type: 'push:results',
+        items: cancelled.map(({ postId }) => ({ postId, status: 'cancelled' })),
+      });
+    }
+    // Open pages may show verdicts that no longer follow from the repeat-offender rules.
+    if (
+      before.escalationEnabled &&
+      (!escalationEnabled || escalationThreshold > before.escalationThreshold)
+    ) {
+      this.deps.push({ type: 'push:accountReset' });
+    }
+    await this.deps.kv.set({ settings: this.settings });
   }
 
   private async account(action: AccountAction, rawHandle: string): Promise<void> {
@@ -343,17 +431,22 @@ export class ShieldService {
     };
   }
 
-  private scheduleFlush(): void {
-    this.flushTimer ??= setTimeout(() => void this.flush(), FLUSH_DELAY_MS);
+  private scheduleFlush(delay = FLUSH_DELAY_MS): void {
+    this.flushTimer ??= setTimeout(() => void this.flush(), delay);
+  }
+
+  /** Backs off so that a full disk does not keep the worker busy forever. */
+  private retryFlush(): void {
+    this.flushFailures++;
+    this.scheduleFlush(Math.min(MAX_FLUSH_DELAY_MS, FLUSH_DELAY_MS * 2 ** this.flushFailures));
   }
 
   async flush(): Promise<void> {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
-    try {
-      await Promise.all([this.cache.flush(), this.accounts.flush(), this.stats.flush()]);
-    } catch {
-      // Quota or I/O failure: keep serving from memory.
-    }
+    const writes = await Promise.allSettled([this.cache.flush(), this.accounts.flush(), this.stats.flush()]);
+    // Quota or I/O failure: keep serving from memory; each store remembers what it still has to write.
+    if (writes.some((w) => w.status === 'rejected')) this.retryFlush();
+    else this.flushFailures = 0;
   }
 }

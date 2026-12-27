@@ -44,7 +44,8 @@ export interface Responses {
 export type TabPush =
   | { type: 'push:view'; view: ContentView }
   | { type: 'push:results'; items: ScanItem[] }
-  | { type: 'push:accountReset'; handle: string }
+  /** Without a handle: repeat-offender rules changed for every account. */
+  | { type: 'push:accountReset'; handle?: string }
   | { type: 'push:cacheCleared' };
 
 export function send<M extends Message>(message: M): Promise<Responses[M['type']]> {

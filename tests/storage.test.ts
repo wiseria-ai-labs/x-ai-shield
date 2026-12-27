@@ -66,6 +66,56 @@ describe('PostCache', () => {
   });
 });
 
+describe('storage failures', () => {
+  it('keeps every store dirty until a write succeeds', async () => {
+    const kv = new MemoryKV();
+    const stores = [new PostCache(kv), new AccountStats(kv), new DailyStats(kv)] as const;
+    stores[0].set('a', rec());
+    stores[1].recordHit('bot', '1');
+    stores[2].recordScan('1', true);
+    kv.failing = true;
+    for (const s of stores) await expect(s.flush()).rejects.toThrow('quota');
+    kv.failing = false;
+    for (const s of stores) await s.flush();
+    expect([...kv.data.keys()].sort()).toEqual(['accountStats', 'dailyStats', 'pc:a']);
+  });
+
+  it('still removes cleared rows when the first attempt fails', async () => {
+    const kv = new MemoryKV();
+    const cache = new PostCache(kv);
+    cache.set('a', rec());
+    await cache.flush();
+    kv.failing = true;
+    await expect(cache.clear()).rejects.toThrow('quota');
+    expect(cache.size).toBe(0);
+    kv.failing = false;
+    await cache.flush();
+    expect(kv.data.size).toBe(0);
+  });
+
+  it('does not let a flush in progress bring cleared rows back', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    class SlowRemove extends MemoryKV {
+      override async remove(keys: string[]) {
+        await gate;
+        await super.remove(keys);
+      }
+    }
+    const kv = new SlowRemove();
+    const cache = new PostCache(kv, Date.now, 1);
+    cache.set('evicted', rec());
+    cache.set('kept', rec());
+    const flushing = cache.flush();
+    await Promise.resolve();
+    const clearing = cache.clear();
+    cache.set('new', rec());
+    release();
+    await Promise.all([flushing, clearing, cache.flush()]);
+    expect([...kv.data.keys()]).toEqual(['pc:new']);
+  });
+});
+
 describe('AccountStats', () => {
   it('escalates on N distinct posts', () => {
     const s = new AccountStats(new MemoryKV());

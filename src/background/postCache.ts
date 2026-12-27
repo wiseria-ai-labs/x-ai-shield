@@ -33,6 +33,8 @@ export class PostCache {
   /** Insertion order is recency order: first = least recently used. */
   private entries = new Map<string, Entry>();
   private readonly dirty = new Set<string>();
+  /** Storage operations run one at a time, so a slow flush cannot write back what clear() removed. */
+  private tail: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly kv: KV,
@@ -79,24 +81,47 @@ export class PostCache {
     this.evict();
   }
 
-  async clear(): Promise<void> {
-    const keys = [...new Set([...this.entries.keys(), ...this.dirty])].map((id) => PREFIX + id);
+  /** Forgets everything at once; the stored rows follow. */
+  clear(): Promise<void> {
+    const ids = [...new Set([...this.entries.keys(), ...this.dirty])];
     this.entries.clear();
     this.dirty.clear();
-    if (keys.length) await this.kv.remove(keys);
+    return this.enqueue(ids, async () => {
+      if (ids.length) await this.kv.remove(ids.map((id) => PREFIX + id));
+    });
   }
 
-  async flush(): Promise<void> {
+  flush(): Promise<void> {
+    return this.enqueue([], () => this.write());
+  }
+
+  /** `ids` are marked dirty again if the operation fails, so the next flush settles them. */
+  private enqueue(ids: string[], op: () => Promise<void>): Promise<void> {
+    const done = this.tail.then(op).catch((e: unknown) => {
+      for (const id of ids) this.dirty.add(id);
+      throw e;
+    });
+    this.tail = done.catch(() => undefined);
+    return done;
+  }
+
+  private async write(): Promise<void> {
+    const ids = [...this.dirty];
     const writes: Record<string, unknown> = {};
     const removes: string[] = [];
-    for (const id of this.dirty) {
+    for (const id of ids) {
       const entry = this.entries.get(id);
       if (entry) writes[PREFIX + id] = entry;
       else removes.push(PREFIX + id);
     }
     this.dirty.clear();
-    if (removes.length) await this.kv.remove(removes);
-    if (Object.keys(writes).length) await this.kv.set(writes);
+    try {
+      if (removes.length) await this.kv.remove(removes);
+      if (Object.keys(writes).length) await this.kv.set(writes);
+    } catch (e) {
+      for (const id of ids) this.dirty.add(id);
+      throw e;
+    }
   }
 
   private expired(entry: Entry): boolean {

@@ -9,9 +9,14 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 /**
  * Bounded retries: 429 at most twice (honouring Retry-After), transient
- * failures once, anything else (bad key, bad request) never.
+ * failures once, anything else (bad key, bad request) never. `stop` is asked
+ * after each wait, so a retry nobody wants any more is not sent.
  */
-export async function withRetry<T>(call: () => Promise<T>, wait: (ms: number) => Promise<void> = sleep): Promise<T> {
+export async function withRetry<T>(
+  call: () => Promise<T>,
+  wait: (ms: number) => Promise<void> = sleep,
+  stop: () => boolean = () => false,
+): Promise<T> {
   let rateLimited = 0;
   let transient = 0;
   for (;;) {
@@ -30,6 +35,7 @@ export async function withRetry<T>(call: () => Promise<T>, wait: (ms: number) =>
       } else {
         throw error;
       }
+      if (stop()) throw error;
     }
   }
 }

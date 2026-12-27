@@ -55,14 +55,19 @@ export class DailyStats {
   async flush(): Promise<void> {
     if (!this.dirty) return;
     this.dirty = false;
-    await this.kv.set({
-      [KEY]: {
-        date: this.date,
-        scannedIds: [...this.scanned],
-        flaggedIds: [...this.flagged],
-        cacheHitIds: [...this.cacheHits],
-      },
-    });
+    try {
+      await this.kv.set({
+        [KEY]: {
+          date: this.date,
+          scannedIds: [...this.scanned],
+          flaggedIds: [...this.flagged],
+          cacheHitIds: [...this.cacheHits],
+        },
+      });
+    } catch (e) {
+      this.dirty = true;
+      throw e;
+    }
   }
 
   private roll(): void {

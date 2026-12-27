@@ -1,6 +1,6 @@
 export interface BatchQueueOptions<T> {
   /** Processes one batch. Must handle its own errors; a rejection is ignored. */
-  run(batch: T[]): Promise<void>;
+  run(batch: T[], urgent: boolean): Promise<void>;
   /** Items that trigger an immediate dispatch. */
   batchSize?: number;
   /** Upper bound when a backlog has built up. */
@@ -15,7 +15,7 @@ export interface BatchQueueOptions<T> {
  * queued or in flight is never accepted twice.
  */
 export class BatchQueue<T extends { postId: string }> {
-  private readonly run: (batch: T[]) => Promise<void>;
+  private readonly run: (batch: T[], urgent: boolean) => Promise<void>;
   private readonly batchSize: number;
   private readonly maxBatch: number;
   private readonly waitMs: number;
@@ -55,9 +55,10 @@ export class BatchQueue<T extends { postId: string }> {
     this.pump();
   }
 
-  /** Remove and return everything not yet dispatched, except urgent items. */
-  drainWaiting(): T[] {
-    const items = this.waiting;
+  /** Remove and return everything not yet dispatched; urgent items only on request. */
+  drain(includeUrgent = false): T[] {
+    const items = includeUrgent ? [...this.urgent, ...this.waiting] : this.waiting;
+    if (includeUrgent) this.urgent = [];
     this.waiting = [];
     this.disarm();
     return items;
@@ -67,7 +68,7 @@ export class BatchQueue<T extends { postId: string }> {
     while (this.active < this.concurrency) {
       const batch = this.next();
       if (!batch) break;
-      this.dispatch(batch);
+      this.dispatch(batch.items, batch.urgent);
     }
     if (!this.waiting.length) this.disarm();
     else if (!this.due && !this.timer) {
@@ -79,20 +80,20 @@ export class BatchQueue<T extends { postId: string }> {
     }
   }
 
-  private next(): T[] | undefined {
+  private next(): { items: T[]; urgent: boolean } | undefined {
     const first = this.urgent.shift();
-    if (first) return [first];
+    if (first) return { items: [first], urgent: true };
     if (this.waiting.length >= this.batchSize || (this.due && this.waiting.length)) {
-      return this.waiting.splice(0, this.maxBatch);
+      return { items: this.waiting.splice(0, this.maxBatch), urgent: false };
     }
     return undefined;
   }
 
-  private dispatch(batch: T[]): void {
+  private dispatch(batch: T[], urgent: boolean): void {
     this.active++;
     for (const item of batch) this.inFlight.add(item.postId);
     void Promise.resolve()
-      .then(() => this.run(batch))
+      .then(() => this.run(batch, urgent))
       .catch(() => undefined)
       .then(() => {
         this.active--;

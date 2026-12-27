@@ -124,7 +124,10 @@ export type ScanItem =
   | { postId: string; status: 'pending' }
   | { postId: string; status: 'skipped' }
   | { postId: string; status: 'whitelisted' }
-  | { postId: string; status: 'error'; code: ErrorCode };
+  /** Taken off the queue before it was sent, because the user switched scanning off. */
+  | { postId: string; status: 'cancelled' }
+  /** `attempted`: the provider was really asked, as opposed to scanning being paused. */
+  | { postId: string; status: 'error'; code: ErrorCode; attempted?: boolean };
 
 export type AccountAction = 'block' | 'unblock' | 'whitelist' | 'unwhitelist' | 'resetEscalation';
 
