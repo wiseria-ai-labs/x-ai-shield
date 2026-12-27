@@ -1,6 +1,6 @@
 {
   "name": "x-ai-shield",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "识别并标记或过滤 X 上的 AI 生成内容",
   "type": "module",
