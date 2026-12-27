@@ -2,13 +2,14 @@
 
 > **版本**：v0.1.0 (MVP)  
 > **形态**：Chrome Extension Manifest V3（TypeScript + Vite 构建至 `dist/`）  
-> **分发方式**：仅内部/个人本地加载（Sideload，`chrome://extensions` 加载 `dist/`），**不发布**至 Chrome Web Store  
+> **分发方式**：通过 GitHub Release 分发，本地加载（Sideload，`chrome://extensions` 加载 `dist/`），**不发布**至 Chrome Web Store  
 > **核心定位**：面向中英双语 X（x.com / twitter.com）重度用户的个人 AI 生成内容 / AI Slop 实时诊断与过滤扩展；BYOK（自带 API Key）优先，诊断引擎采用可插拔接口层，为后续接入自建托管 API 留出零 UI 改动升级路径。
 
 > **v0.2.0 变更**（优先于下文的旧描述，详见 `README.md`）：
 > - 正文下方的诊断胶囊已移除；判定、诊断中、失败与名单状态统一显示在推文右上角的盾牌上，点击盾牌打开 Popover。折叠条与隐藏行为不变。
 > - Provider 分为「预设厂商」（OpenCode Go、OpenAI、Gemini、Anthropic、DeepSeek、xAI、OpenRouter）与「自定义 API」（OpenAI、Anthropic、Gemini、托管诊断四种协议）；模型列表自动读取。
 > - `settings.providers` 以 `src/providers/meta.ts` 中的 id 为键，并新增 `settings.providersVersion`。
+> - 域名权限改为最小默认集：`host_permissions` 仅包含 `x.com`、`twitter.com` 与默认 `generativelanguage.googleapis.com`；`https://*/*`、`http://localhost/*`、`http://127.0.0.1/*` 移至 `optional_host_permissions` 按需申请。
 
 ---
 
@@ -232,7 +233,7 @@ export interface DiagnosisProvider {
 - **技术栈**：TypeScript（strict 模式）+ Vite 构建，产物完整输出至 `dist/`，开箱即可在 `chrome://extensions` 加载。
 - **权限最小化**：
   - `permissions`: `["storage"]`
-  - `host_permissions`: `["https://x.com/*", "https://twitter.com/*", "https://*/*", "http://localhost/*"]`（因个人 sideload 需支持任意 BYOK / 本地代理 / 自建 API 域名）。
+  - `host_permissions`: `["https://x.com/*", "https://twitter.com/*", "https://*/*", "http://localhost/*"]`（v0.1.0 方案，因本地加载需支持任意 BYOK / 本地代理 / 自建 API 域名；v0.2.0 起已改为按需申请的 `optional_host_permissions`，见文首变更说明）。
 - **图标资源**：提供 `16x16`、`48x48`、`128x128` 三套 PNG 图标并在 `manifest.json` 的 `icons` 与 `action.default_icon` 正确声明。
 - **隐私与安全**：API Key 仅保存在本地 `chrome.storage.local`，绝不写入页面 `localStorage`、不输出至 `console.log`、不以 URL query 参数明文传递。
 
@@ -240,7 +241,7 @@ export interface DiagnosisProvider {
 
 ## 5. 验收标准清单（Acceptance Criteria）
 
-评审与测试人员可按以下逐项验证 MVP v0.1.0 交付质量：
+可按以下清单逐项验证 MVP v0.1.0 交付质量：
 
 ### A. 构建与加载
 - [ ] `npm run build`（或对应 Vite 构建命令）零 TypeScript / 打包错误，输出合法 MV3 扩展至 `dist/`。

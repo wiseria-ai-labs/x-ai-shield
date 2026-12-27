@@ -8,8 +8,8 @@ import { chromiumPath } from './browser.mjs';
 const root = fileURLToPath(new URL('..', import.meta.url));
 export const shots = join(root, '.e2e');
 
-/** Chromium with dist/ loaded, in a profile of its own so that suites can run side by side. */
-export async function launch() {
+/** Chromium with dist/ loaded, in a profile of its own so that suites can run side by side. `overrides` are Playwright context options. */
+export async function launch(overrides = {}) {
   mkdirSync(shots, { recursive: true });
   // Chrome's permission prompt cannot be answered from here, so a copy of dist/ gets
   // access to localhost up front. 127.0.0.1 stays ungranted.
@@ -25,6 +25,7 @@ export async function launch() {
     headless: false,
     viewport: { width: 1000, height: 900 },
     args: ['--headless=new', `--disable-extensions-except=${dist}`, `--load-extension=${dist}`],
+    ...overrides,
   });
   context.setDefaultTimeout(10_000); // Fail fast; everything here is local.
   const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent('serviceworker'));
