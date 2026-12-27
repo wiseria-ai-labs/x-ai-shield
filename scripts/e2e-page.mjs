@@ -35,6 +35,15 @@ function clientScript(posts) {
   window.addFreshPosts = () => {
     list.innerHTML = [1, 2, 3].map((i) => cell({ id: `90${i}`, handle: `fresh${i}`, text: `Fresh post number ${i} with clearly enough words to be classified today` })).join('');
   };
+  // As in X's photo viewer: a dialog next to <main>, not inside it.
+  window.openDialog = () => {
+    const layer = document.createElement('div');
+    layer.id = 'layers';
+    layer.innerHTML = `<div role="dialog">${card({ id: '801', handle: 'dialog_reply', text: 'Replying from the photo viewer with clearly enough words to be classified' })}</div>`;
+    document.querySelector('#react-root').append(layer);
+  };
+  window.closeDialog = () => document.querySelector('#layers').remove();
+  window.addSpammer = (id) => list.insertAdjacentHTML('beforeend', cell({ id, handle: 'spammer', text: 'whatever' }));
   window.startVirtualList = () => {
     const ROW = 190;
     const slop = (i) => i % 3 === 0;

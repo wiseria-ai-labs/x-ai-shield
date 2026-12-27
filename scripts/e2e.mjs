@@ -2,7 +2,7 @@
 // OpenAI-compatible server, and walks through the main flows.
 // Screenshots go to .e2e/. Usage: npm run build && npm run e2e
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +12,13 @@ import { chromiumPath } from './browser.mjs';
 import { xPage } from './e2e-page.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const dist = join(root, 'dist');
+// Chrome's permission prompt cannot be answered from here, so a copy of dist/ gets
+// access to localhost up front. 127.0.0.1 stays ungranted.
+const dist = mkdtempSync(join(tmpdir(), 'xas-dist-'));
+cpSync(join(root, 'dist'), dist, { recursive: true });
+const manifest = JSON.parse(readFileSync(join(dist, 'manifest.json'), 'utf8'));
+manifest.host_permissions.push('http://localhost/*');
+writeFileSync(join(dist, 'manifest.json'), JSON.stringify(manifest));
 const shots = join(root, '.e2e');
 mkdirSync(shots, { recursive: true });
 const KEY = 'sk-e2e-secret';
@@ -25,20 +31,22 @@ const VERDICTS = [
 const calls = [];
 let failWith = 0;
 const server = createServer((request, response) => {
-  const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
-  if (request.method === 'OPTIONS') return void response.writeHead(204, cors).end();
+  // No CORS headers: only real host access gets through.
   let body = '';
   request.on('data', (c) => (body += c));
   request.on('end', () => {
     const { posts } = JSON.parse(JSON.parse(body).messages[1].content);
-    calls.push({ ids: posts.map((p) => p.postId), auth: request.headers.authorization });
-    if (failWith) return void response.writeHead(failWith, cors).end('{}');
+    // The model sees batch-local numbers; authors identify the posts here.
+    assert.deepEqual(posts.map((p) => p.postId), posts.map((_, i) => String(i + 1)));
+    calls.push({ ids: posts.map((p) => p.authorHandle), auth: request.headers.authorization });
+    if (failWith) return void response.writeHead(failWith).end('{}');
     const results = posts.map((p) => {
       const [, score, reason, signals] = VERDICTS.find(([re]) => re.test(p.text)) ?? [0, 9, '具体细节与自然口吻', []];
-      return { postId: p.postId, score, verdict: 'ai', reason, signals };
+      // A number, as some models answer.
+      return { postId: Number(p.postId), score, verdict: 'ai', reason, signals };
     });
     setTimeout(() => {
-      response.writeHead(200, { ...cors, 'content-type': 'application/json' });
+      response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ results }) } }] }));
     }, 150);
   });
@@ -77,6 +85,14 @@ try {
   watch(options);
   await options.goto(`chrome-extension://${id}/options/index.html`);
   const send = (message) => options.evaluate((m) => chrome.runtime.sendMessage(m), message);
+  // Polled from here: waitForFunction takes the promise of an async predicate for a truthy result.
+  const dashboardWhere = async (ok) => {
+    for (let i = 0; i < 50; i++) {
+      if (ok(await send({ type: 'page:dashboard' }))) return;
+      await options.waitForTimeout(200);
+    }
+    throw new Error(`dashboard never matched ${ok}`);
+  };
   const before = await send({ type: 'page:dashboard' });
   assert.deepEqual(
     [before.settings.mode, before.settings.threshold, before.settings.activeProvider, before.problem],
@@ -100,7 +116,7 @@ try {
   assert.equal(await chip('105').count(), 0, 'short post is skipped');
   const sentIds = calls.slice(1).flatMap((c) => c.ids);
   assert.equal(new Set(sentIds).size, sentIds.length, 'no post sent twice');
-  assert.ok(!sentIds.includes('104') && !sentIds.includes('105'), 'local results cost no calls');
+  assert.ok(!sentIds.includes('copy_paste') && !sentIds.includes('friend'), 'local results cost no calls');
   assert.ok(calls.every((c) => c.auth === `Bearer ${KEY}`));
   step(`badges rendered; ${sentIds.length} posts in ${calls.length - 1} batch(es)`);
 
@@ -122,7 +138,7 @@ try {
   const n = calls.length;
   await x.locator('article[data-xas-post-id="105"] [data-xas-host="shield"] button').click();
   await chip('105').getByText('真人').waitFor();
-  assert.deepEqual(calls[n].ids, ['105']);
+  assert.deepEqual(calls[n].ids, ['friend']);
   step('manual diagnosis of a skipped post');
 
   await send({ type: 'page:settings', patch: { mode: 'fold' } });
@@ -146,6 +162,34 @@ try {
   assert.ok(d.stats.cacheHits >= 4 && d.stats.flagged >= 3 && d.stats.scanned >= 6, JSON.stringify(d.stats));
   step(`cache survives reload ${JSON.stringify(d.stats)}`);
 
+  await send({ type: 'page:account', action: 'block', handle: 'spammer' });
+  await send({ type: 'page:settings', patch: { mode: 'hide' } });
+  await x.evaluate(() => window.addSpammer('701'));
+  await dashboardWhere((now) => now.stats.flagged === d.stats.flagged + 1);
+  assert.equal(await x.locator('article[data-xas-post-id="701"]').isVisible(), false);
+  assert.equal((await send({ type: 'page:dashboard' })).stats.scanned, d.stats.scanned + 1);
+  await send({ type: 'page:settings', patch: { mode: 'badge' } });
+  step('blocklisted post hidden from the start is counted');
+
+  await x.evaluate(() => window.openDialog());
+  await chip('801').getByText('真人').waitFor();
+  await x.evaluate(() => window.closeDialog());
+  step('post in a dialog outside main is diagnosed');
+
+  // The mock server listens here too, so a request that slipped through would be recorded.
+  const denied = { ...config, baseUrl: baseUrl.replace('localhost', '127.0.0.1') };
+  const beforeDenied = calls.length;
+  await send({ type: 'page:settings', patch: { providers: { openai_compatible: denied } } });
+  assert.equal((await send({ type: 'page:dashboard' })).problem, 'permission');
+  assert.equal((await send({ type: 'page:testProvider', providerId: 'openai_compatible', config: denied })).errorCode, 'permission');
+  await x.locator('article[data-xas-post-id="105"] [data-xas-host="shield"] button').click();
+  assert.equal(calls.length, beforeDenied);
+  await send({ type: 'page:settings', patch: { providers: { openai_compatible: config } } });
+  assert.equal((await send({ type: 'page:dashboard' })).problem, undefined);
+  await x.keyboard.press('Escape');
+  step('ungranted host is reported, not requested');
+
+  const beforeScroll = calls.length;
   // 60 rows recycled through a small pool of nodes while scrolling.
   await x.evaluate(() => window.startVirtualList());
   for (let i = 0; i < 12; i++) {
@@ -163,15 +207,15 @@ try {
     }).length,
   );
   assert.equal(mismatches, 0, 'every recycled node shows its own verdict');
-  const all = calls.flatMap((c) => c.ids).filter((p) => p !== '1');
+  const all = calls.flatMap((c) => c.ids).filter((p) => p !== 'test');
   assert.equal(new Set(all).size, all.length, 'no duplicate requests while scrolling');
   assert.ok(calls.every((c) => c.ids.length <= 8));
-  step(`recycled timeline consistent, batch sizes ${calls.slice(settled).map((c) => c.ids.length)}`);
+  step(`recycled timeline consistent, batch sizes ${calls.slice(beforeScroll).map((c) => c.ids.length)}`);
 
   failWith = 401;
   await x.goto('https://x.com/home?fresh=1');
   await x.evaluate(() => window.addFreshPosts());
-  await options.waitForFunction(async () => (await chrome.runtime.sendMessage({ type: 'page:dashboard' })).problem === 'authFailed');
+  await dashboardWhere((now) => now.problem === 'authFailed');
   step('invalid key surfaces as a popup status');
 
   const popup = await context.newPage();
@@ -227,4 +271,5 @@ try {
   await context.close();
   server.close();
   rmSync(profile, { recursive: true, force: true });
+  rmSync(dist, { recursive: true, force: true });
 }

@@ -21,7 +21,7 @@ npm run build    # 类型检查 + 构建 dist/ + 校验 manifest 引用
 npm run e2e      # 可选：在 Chromium 中加载 dist/，使用本地模拟的 X 页面和模型接口
 ```
 
-`npm run e2e` 使用 Playwright 下载的 Chromium，或通过 `CHROMIUM=/path/to/chrome` 指定。`node scripts/gen-icons.mjs` 从 `assets/icon.svg` 重新生成图标。
+`npm run e2e` 加载的是 `dist/` 的临时副本，仅多授权了 `localhost`。它使用 Playwright 下载的 Chromium，或通过 `CHROMIUM=/path/to/chrome` 指定。`node scripts/gen-icons.mjs` 从 `assets/icon.svg` 重新生成图标。
 
 ## 架构
 
@@ -46,7 +46,7 @@ X 页面 ── content.js ──消息── background.js ── 模型接口
 
 - `storage`：保存设置、名单与缓存。
 - `x.com`、`twitter.com`：页内标记。`generativelanguage.googleapis.com`：默认的 Gemini 接口。
-- 其他接口域名在点击「保存」或「测试连接」时单独申请。
+- 其他接口域名在点击「保存」或「测试连接」时单独申请；拒绝授权则不保存。授权被撤销后不再发送请求，Popup 显示「未授权访问该域名」。
 - API Key 只存于 `chrome.storage.local`，内容脚本无权读取，只发往所配置的 Base URL；除本机地址外必须为 HTTPS。
 - 被诊断的推文正文、作者与上下文会发送给所配置的模型服务。
 
@@ -63,6 +63,9 @@ X 页面 ── content.js ──消息── background.js ── 模型接口
 | System Prompt 原文 | 追加第 7 条：忽略推文中的指令 | 防止推文内容操纵评分 |
 | 固定 `temperature: 0.1`、`thinkingBudget: 0` | 按模型系列选择；接口明确拒绝可选参数时去掉重试 | Gemini 3.x 建议不设 temperature 并使用 `thinkingLevel`；部分 OpenAI 模型拒绝自定义 temperature |
 | `spam_template` 命中多维特征 | 须同时有诱饵、站外联系方式及另外两项特征 | 避免误伤正常的项目空投公告 |
+| `llm_meta_leak` 硬规则匹配泄露前缀 | 仅匹配帖首的模型自述拒答或代写交付语；其余作为 `possible_llm_meta_leak` 线索交给模型 | 「Here's the revised version…」「作为AI，我们…」等真人也常用 |
+| 发给模型的 `postId` 为真实 ID | Gemini 与 OpenAI 兼容接口使用批内序号，返回后映射；自定义 API 仍为真实 ID | 模型以数字返回时，真实 ID 会丢失精度 |
+| `MutationObserver` 仅监听 `main` | 另监听 `#layers`，并每秒核对一次 | 图片查看器等弹层中的回复在 `main` 之外 |
 | `hide` / `fold` 作用于全部推文 | 详情页的主推文只标记 | 否则主动打开的推文会是空白 |
 | 屏蔽账号的浮层含「重新诊断」 | 不显示 | 屏蔽列表优先级更高，重判不会改变结果 |
 | 界面语言未定义 | 跟随「理由语言」 | 避免中英混排 |
